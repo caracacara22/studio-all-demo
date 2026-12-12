@@ -2,7 +2,6 @@
 import { onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 import { AlwaysStencilFunc, BackSide, Box3, BufferAttribute, BufferGeometry, CanvasTexture, Color, DecrementWrapStencilOp, DirectionalLight, DoubleSide, FrontSide, GridHelper, Group, HemisphereLight, IncrementWrapStencilOp, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, NotEqualStencilFunc, PerspectiveCamera, Plane, PlaneGeometry, ReplaceStencilOp, Scene, SRGBColorSpace, Texture, Vector3, WebGLRenderer, type Material } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
-import { ViewportGizmo } from 'three-viewport-gizmo';
 import { useLocale } from '~/@base/locale';
 import type { MeshData } from '~/@engine/base-processing';
 import type { BaseAppearance, BaseProcessingController } from '../index';
@@ -29,9 +28,6 @@ onMounted(() => {
     const hemi = new HemisphereLight(0xffffff, 0x44485c, 2.2), key = new DirectionalLight(0xffffff, 2.7), fill = new DirectionalLight(0xd4ddff, 1.4);
     const underside = new DirectionalLight(0xffedc8, 1.8);
     scene.add(hemi, key, fill, underside);
-    const gizmo = new ViewportGizmo(camera, renderer, { container: host.value, placement: 'bottom-right', size: 88, offset: { bottom: 74, right: 14 } });
-    disposers.push(() => gizmo.dispose());
-    gizmo.attachControls(controls);
     const keepPlane = new Plane(), removePlane = new Plane();
     let sourceMaterials: MeshStandardMaterial[] = [], sourceTextures: Texture[] = [], sourceGeneration = 0;
     const solid = new MeshStandardMaterial({ color: '#d9dce5', roughness: 0.7, side: DoubleSide });
@@ -256,7 +252,7 @@ onMounted(() => {
     disposers.push(watch(() => [tool.plane, tool.planeCenter, tool.rotation, tool.view, tool.mode], appearance));
     const resize = new ResizeObserver(() => {
       const w = host.value?.clientWidth ?? 0, h = host.value?.clientHeight ?? 0; if (!w || !h) return;
-      renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix(); gizmo.update();
+      renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
     }); resize.observe(host.value);
     disposers.push(() => resize.disconnect());
     function render() {
@@ -264,7 +260,7 @@ onMounted(() => {
       // Do not draw the ground grid in front of the model when inspecting its underside.
       if (floor) floor.visible = camera.position.y >= floor.position.y;
       baseControls.update();
-      renderer.render(scene, camera); gizmo.render();
+      renderer.render(scene, camera);
     }
     render();
   } catch (e) { cleanup(); error.value = e instanceof Error ? e.message : String(e); }
@@ -276,19 +272,13 @@ onBeforeUnmount(() => cleanup());
     <div ref="host" class="base-canvas" />
     <output v-if="gizmoFeedback" class="base-gizmo-feedback" :style="{ left: gizmoFeedback.x + 'px', top: gizmoFeedback.y + 'px' }" :aria-label="gizmoFeedback.kind === 'rotation' ? t('Base Y rotation', '底座 Y 轴旋转') : t('Scale', '缩放')">{{ gizmoFeedback.kind === 'rotation' ? `Y ${gizmoFeedback.value.toFixed(1)}°` : `${gizmoFeedback.value.toFixed(2)}×` }}</output>
     <div class="base-view-top">
-      <div v-if="tool.mode === 'flatten'" class="base-view-tabs" role="group" :aria-label="t('Base processing view', '底面处理视图')">
-        <button :class="{ active: tool.view === 'preview' }" @click="tool.view = 'preview'">{{ t('Cut preview', '切割预览') }}</button>
-        <button :class="{ active: tool.view === 'result' }" :disabled="!tool.result" @click="tool.view = 'result'">{{ t('Result', '处理结果') }}</button>
-      </div>
       <button class="base-fit" :disabled="!tool.source" @click="fit">{{ t('Reset view', '重置视角') }}</button>
     </div>
-    <div v-if="tool.mode === 'add' && tool.source" class="base-view-hint">{{ tool.textSelected && tool.textSurfaceHeld ? t('Keeping the last fit · Move inward or scale text down', '已保留最近贴合 · 请向内移动或缩小文字') : tool.textSelected && tool.textSurfaceAttached && tool.textSnapped ? t('Fitted to surface · Drag along the base · Pull away to detach', '已贴合表面 · 可沿底座拖动 · 拖远解除吸附') : tool.textSelected ? t('Arrows: move · Corners: scale · Drag onto the base to fit its surface', '箭头移动 · 角点缩放 · 拖到底座表面自动贴合') : tool.baseSelected ? t('Arrows: move · Corners: scale · Y ring: rotate', '箭头移动 · 角点缩放 · Y 环旋转') : tool.textAdded ? t('Click the base or text to show controls · Drag elsewhere to orbit', '单击底座或文字显示编辑控件 · 拖动其他区域观察模型') : t('Click the base to move, scale and rotate · Drag elsewhere to orbit', '单击底座显示移动、缩放和旋转控件 · 拖动其他区域观察模型') }}</div>
-    <div v-else class="base-view-hint">{{ tool.view === 'preview' ? t('Select X, Y or Z to set the cut plane · Drag to orbit', '选择 X、Y 或 Z 设置切面 · 拖动观察模型') : t('Actual processed geometry · Export from the top bar', '真实处理结果 · 可从顶部导出') }}</div>
     <div v-if="!tool.source" class="base-empty">{{ t('Import a model from the top bar to begin', '从顶部导入模型开始处理') }}</div>
     <div v-if="error" class="base-view-error" role="alert">{{ error }}</div>
   </div>
 </template>
 <style scoped>
-.base-view,.base-canvas{position:absolute;inset:0}.base-view{background:radial-gradient(ellipse at 50% 42%,#34353c 0,#202127 45%,#14151a 85%);border-radius:20px;overflow:hidden}.base-canvas :deep(canvas){display:block;width:100%;height:100%}.base-view-top{position:absolute;top:18px;left:20px;right:20px;display:flex;justify-content:space-between;gap:12px;pointer-events:none}.base-view-tabs{display:flex;background:#15161cbb;border:1px solid #ffffff12;border-radius:12px;padding:4px;gap:3px;pointer-events:auto;backdrop-filter:blur(12px)}.base-view-tabs button{color:#9b9eac;font-size:12px;padding:8px 14px;border-radius:8px}.base-view-tabs button.active{background:#ffffff12;color:#f8df70}.base-mode-label{padding:9px 13px;border:1px solid #ffffff12;border-radius:10px;background:#15161cbb;color:#f8df70;font-size:12px;backdrop-filter:blur(12px)}.base-fit{pointer-events:auto;border:1px solid #ffffff18;border-radius:9px;background:#17181caa;padding:6px 12px;font-size:11px;color:#bfc1ce}.base-view-hint{position:absolute;bottom:24px;left:50%;transform:translateX(-50%);background:#17181fca;border:1px solid #ffffff12;border-radius:24px;padding:10px 18px;max-width:90%;text-align:center;font-size:11px;color:#9fa4b7;pointer-events:none;white-space:nowrap}.base-empty{position:absolute;inset:50% 0 auto;text-align:center;color:#8b90a2;font-size:14px;pointer-events:none}.base-view-error{position:absolute;bottom:80px;left:24px;color:#f0a6a0;font-size:12px}@media(max-width:1000px){.base-view-tabs button{padding:8px}.base-fit{display:none}.base-view-hint{white-space:normal;width:90%}}
+.base-view,.base-canvas{position:absolute;inset:0}.base-view{background:radial-gradient(ellipse at 50% 42%,#34353c 0,#202127 45%,#14151a 85%);border-radius:20px;overflow:hidden}.base-canvas :deep(canvas){display:block;width:100%;height:100%}.base-view-top{position:absolute;top:18px;left:20px;right:20px;display:flex;justify-content:flex-end;gap:12px;pointer-events:none}.base-mode-label{padding:9px 13px;border:1px solid #ffffff12;border-radius:10px;background:#15161cbb;color:#f8df70;font-size:12px;backdrop-filter:blur(12px)}.base-fit{pointer-events:auto;border:1px solid #ffffff18;border-radius:9px;background:#17181caa;padding:6px 12px;font-size:11px;color:#bfc1ce}.base-empty{position:absolute;inset:50% 0 auto;text-align:center;color:#8b90a2;font-size:14px;pointer-events:none}.base-view-error{position:absolute;bottom:80px;left:24px;color:#f0a6a0;font-size:12px}@media(max-width:1000px){.base-fit{display:none}}
 .base-gizmo-feedback{position:absolute;pointer-events:none;padding:6px 10px;border:1px solid #ffdb5755;border-radius:7px;background:#202126ed;color:#ffdb57;font-size:12px;font-variant-numeric:tabular-nums;box-shadow:0 3px 12px #0004}
 </style>

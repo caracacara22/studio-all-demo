@@ -9,7 +9,7 @@ export interface SegmentPlan {
   mappingDirty?: boolean;
   /** Direct 3D painting changed face ownership; the reference mask is now historical. */
   maskOutdated?: boolean;
-  method?: 'reference-demo-v1';
+  method?: 'reference-demo-v1' | 'surface-curve-v1';
 }
 export interface SegmentResult { plan: SegmentPlan; createdAt: string; confirmed?: boolean; projectId?: string }
 export interface SegmentDraft { options: SegmentOptions; plan: SegmentPlan | null; result: SegmentResult | null; previousPlan?: SegmentPlan; preview2d?: boolean }

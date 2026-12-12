@@ -265,6 +265,14 @@ it.each(['original', 'compare', 'print'] as const)('restores %s projects as a si
   expect(store.viewportSettings.mode).toBe('print'); expect(store.settings.mode).toBe(mode);
   await store.navigateModule('print');
   expect(store.viewportSettings.mode).toBe(mode);
+  // The merged Print panel exposes refinement without entering the legacy module.
+  for (const tool of ['brush', 'fill'] as const) {
+    store.settings.tool = tool;
+    expect(store.viewportSettings.mode).toBe('print');
+    expect(store.settings.mode).toBe(mode);
+    store.settings.tool = 'orbit';
+    expect(store.viewportSettings.mode).toBe(mode);
+  }
   await store.navigateModule('multi-color');
   expect(store.viewportSettings.mode).toBe('print'); expect(store.settings.mode).toBe(mode);
 });

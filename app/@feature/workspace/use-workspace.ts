@@ -48,9 +48,12 @@ export const useWorkspace = defineStore('workspace', () => {
   const colorCount = ref(4); const precision = ref(4); const scheme = ref<'high' | 'low'>('high');
   const settings = ref<ViewerSettings>({ mode: 'compare', compareSplit: 0.5, height: 80, layers: false, grid: false, tool: 'orbit', radius: 3, workflow: 'assignment', preview: { preset: 'studio-v1', exposure: 1, environmentIntensity: 1, environmentRotation: 0 } });
   const preparation = ref(newPreparation());
-  // Keep legacy/Print appearance preferences; Multi-color always renders the assigned model.
-  const viewportSettings = computed<ViewerSettings>(() => preparation.value.activeModule === 'multi-color'
-    ? { ...settings.value, mode: 'print' } : settings.value);
+  // Show the assigned colors during refinement and restore the preferred view on exit.
+  const viewportSettings = computed<ViewerSettings>(() => {
+    const { tool } = settings.value;
+    return preparation.value.activeModule === 'multi-color' || tool === 'brush' || tool === 'fill'
+      ? { ...settings.value, mode: 'print' } : settings.value;
+  });
   const undoCount = ref(0); const saved = ref(true); const modelInfo = shallowRef<InitResult | null>(null);
   const refinement = shallowRef<RefinementResult | null>(null);
   const selection = shallowRef<Uint32Array>(new Uint32Array());

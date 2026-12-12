@@ -106,6 +106,37 @@ describe('segment viewport stays independent from settings', () => {
 });
 
 describe('segment split → preview → confirm journey', () => {
+  it('collapses successful split settings, reopens without losing the result, and resets for a new model', async () => {
+    const { studio } = fixture();
+    studio.segmentation.drafts.parts.plan = null; studio.segmentation.drafts.parts.result = null;
+    const seg = mount(studio);
+    expect(seg.composerOpen).toBe(true);
+    await seg.split();
+    expect(seg.composerOpen).toBe(false);
+    const result = clone(seg.plan);
+    expect(mount(studio).composerOpen).toBe(false);
+    seg.setMeshTool('brush'); seg.openComposer();
+    expect(seg.composerOpen).toBe(true); expect(seg.meshTool).toBe('select');
+    expect(seg.plan).toEqual(result); expect(seg.confirmed).toBe(false);
+    seg.closeComposer(); expect(seg.composerOpen).toBe(false);
+    seg.openComposer(); seg.setMeshTool('brush');
+    expect(seg.composerOpen).toBe(false); expect(seg.meshTool).toBe('brush');
+    studio.segmentation.drafts.parts.plan = null; studio.segmentation.drafts.parts.result = null;
+    studio.content = { ...studio.content, id: 'model-b' }; await nextTick();
+    expect(seg.composerOpen).toBe(true); expect(seg.meshTool).toBe('select'); expect(seg.displayPlan).toBeNull();
+  });
+
+  it('keeps split settings open when generation fails or only a 2D preview exists', async () => {
+    const { studio } = fixture(), seg = mount(studio);
+    seg.openComposer(); seg.setOption('prompt', '自定义暂不支持的要求');
+    await seg.split(); expect(seg.error).toContain('接入算法'); expect(seg.composerOpen).toBe(true);
+    seg.setOption('prompt', suggestedPrompt('parts')); seg.setPreview2d(true);
+    await seg.split(); expect(seg.editing).toBe(true); expect(seg.composerOpen).toBe(true);
+    seg.cancelEdit(); expect(seg.composerOpen).toBe(true);
+    await seg.split(); await seg.applyEdit();
+    expect(seg.editing).toBe(false); expect(seg.composerOpen).toBe(false);
+  });
+
   it('requires an explicit re-split for the HD source, keeps manual history and exports old masks with the old reference', async () => {
     const { studio } = fixture(), draft = studio.segmentation.drafts.parts;
     studio.segmentation.reference = legacyChickenReference;

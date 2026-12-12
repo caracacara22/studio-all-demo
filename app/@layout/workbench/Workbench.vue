@@ -10,11 +10,14 @@ import BaseViewport from '~/@feature/base-processing/view/BaseViewport.vue';
 import { useSegmentation } from '~/@feature/segmentation/use-segmentation';
 import SegmentPanel from '~/@feature/segmentation/view/SegmentPanel.vue';
 import SegmentViewport from '~/@feature/segmentation/view/SegmentViewport.vue';
+import SegmentPartList from '~/@feature/segmentation/view/SegmentPartList.vue';
 import PrintPreparation from '~/@feature/workspace/view/PrintPreparation.vue';
 import ModuleTooltip from '~/@base/ui/ModuleTooltip.vue';
 import { materialHex, type MaterialRecord } from '~/@feature/materials';
 import { filamentName, filamentSubtitle } from '~/@feature/materials/filaments';
 import MyFilaments from '~/@feature/materials/view/MyFilaments.vue';
+import WorkspaceAssets from './WorkspaceAssets.vue';
+import WorkspaceViewTools from './WorkspaceViewTools.vue';
 import AddPlanFilament from '~/@feature/materials/view/AddPlanFilament.vue';
 const { tr } = useLocale();
 
@@ -25,14 +28,19 @@ const base = useBaseProcessing(() => studio.content, () => studio.settings.heigh
 function openBase() {
   if (studio.busy || segmentation.busy || segmentation.editing || preparingRefine.value) return;
   pickerActive.value = false; addPlanOpen.value = false;
-  baseActive.value = true;
+  segmentation.curve.end(); baseActive.value = true;
 }
 const inSegment = computed(() => studio.preparation.activeModule === 'segment');
-const inMultiColor = computed(() => studio.preparation.activeModule === 'multi-color');
-async function navigateModule(target: 'segment' | 'print' | 'multi-color') {
-  if (segmentation.busy || segmentation.editing) return;
-  if (baseActive.value && target === studio.preparation.activeModule) { baseActive.value = false; return; }
-  baseActive.value = false;
+const inPrint = computed(() => !baseActive.value && !inSegment.value);
+const printPanel = useTemplateRef('printPanel');
+async function navigateModule(target: 'segment' | 'print') {
+  if (studio.busy || segmentation.busy || segmentation.editing) return;
+  if (target === (inSegment.value ? 'segment' : 'print')) {
+    if (target === 'print' && inPrint.value) resetPrintDemo();
+    baseActive.value = false;
+    return;
+  }
+  segmentation.curve.end(); baseActive.value = false;
   if (inSegment.value && segmentation.confirmed && target !== 'segment') await segmentation.forward(target);
   else await studio.navigateModule(target);
 }
@@ -44,9 +52,9 @@ const modelVertices = computed(() => studio.modelInfo?.nw ?? 0);
 const upload = useTemplateRef<HTMLInputElement>('upload');
 const restore = useTemplateRef<HTMLInputElement>('restore');
 const viewport = useTemplateRef('viewport');
-const canvasArea = useTemplateRef<HTMLDivElement>('canvasArea');
-const compareDragging = ref(false);
 const planSection = useTemplateRef<HTMLElement>('planSection');
+const brushButton = useTemplateRef<HTMLButtonElement>('brushButton');
+const fillButton = useTemplateRef<HTMLButtonElement>('fillButton');
 const preparingRefine = ref(false);
 const pickerActive = ref(false);
 const addPlanOpen = ref(false);
@@ -58,7 +66,11 @@ function toggleAddPlan() {
   addPlanOpen.value = !addPlanOpen.value;
 }
 const refineMode = computed(() => studio.settings.tool === 'brush' ? 'brush' : studio.settings.tool === 'fill' ? 'color' : null);
-const refineDisabled = computed(() => studio.busy || preparingRefine.value || !studio.content || !studio.regions.length);
+// The demo starts in Original even when the project already has saved colors.
+const printView = ref<'original' | 'print' | null>(null);
+const displayedPrintView = computed(() => printView.value && refineMode.value ? 'print' : printView.value ?? 'original');
+const printViewportSettings = computed(() => ({ ...studio.viewportSettings, mode: displayedPrintView.value }));
+const refineDisabled = computed(() => printView.value === null || studio.busy || preparingRefine.value || !studio.content || !studio.regions.length);
 const brushSize = computed({
   get: () => Math.round(studio.settings.radius / 12 * 100),
   set: value => { if (Number.isFinite(value)) studio.settings.radius = Math.min(100, Math.max(1, value)) / 100 * 12; },
@@ -67,14 +79,17 @@ const refineIcons = {
   brush: 'm14 4 6 6M10 14l-2-2L17 3a2.1 2.1 0 0 1 3 3l-9 9-1-1ZM8 14c-5-1-3 5-6 6 5 2 9-1 6-6Z',
   bucket: 'm9 3 10 10-8 8-9-9 8-8M3 12h15M6 2l5 5m9 9s-2 2.5-2 4a2 2 0 0 0 4 0c0-1.5-2-4-2-4Z',
   undo: 'M9 5 4 10l5 5M4 10h9a6 6 0 0 1 6 6v3',
-  print: 'M6 9V3h12v6M6 17H3V9h18v8h-3M6 14h12v7H6ZM17 12h1',
+  share: 'M8 11l8-5m-8 7 8 5M8 12a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM21 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Zm0 14a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0Z',
+  publish: 'M12 16V3m-4 4 4-4 4 4M6 12H4v8h16v-8h-2',
   export: 'M12 3v13m-5-5 5 5 5-5M3 16v5h18v-5',
   close: 'm6 6 12 12M6 18 18 6',
   picker: 'M15 4l5 5M14 5 5 14v3l-3 3 1 1 3-3h3l10-10a2.8 2.8 0 0 0-4-4Z',
 };
 const myFilamentsOpen = ref(false);
 const pendingRegenerate = ref(false);
-const inviteDialog = ref(false);
+const printabilityReady = ref(false);
+const matchSettingsOpen = ref(false);
+const matchingFilaments = ref(false);
 
 const preferOwned = ref(true);
 const ownedIds = ref<string[]>([]);
@@ -106,18 +121,29 @@ function returnToPlan() {
   studio.draft = null;
   if (studio.settings.workflow === 'validation') studio.setWorkflow('assignment');
 }
-function generatePlan() {
+async function generatePlan() {
+  if (!printabilityReady.value || !studio.content || studio.busy || matchingFilaments.value) return;
   normalizeColorCount();
   normalizeDetail();
   finishRefine();
   returnToPlan();
-  void studio.segment({ ownedIds: ownedIds.value, preferOwned: preferOwned.value });
+  matchingFilaments.value = true;
+  try {
+    await studio.segment({ ownedIds: ownedIds.value, preferOwned: preferOwned.value });
+    if (!studio.failure) {
+      matchSettingsOpen.value = false;
+      printView.value = 'print';
+    }
+  } finally {
+    matchingFilaments.value = false;
+  }
 }
 function requestGenerate() {
+  if (!printabilityReady.value || studio.busy || matchingFilaments.value) return;
   if (studio.undoCount > 0) pendingRegenerate.value = true;
-  else generatePlan();
+  else void generatePlan();
 }
-function confirmGenerate() { pendingRegenerate.value = false; generatePlan(); }
+function confirmGenerate() { pendingRegenerate.value = false; void generatePlan(); }
 function selectPlan(index: number) {
   if (studio.busy) return;
   pickerActive.value = false; closeAddPlan();
@@ -137,34 +163,48 @@ function togglePicker() {
   studio.previewFill(null);
 }
 async function startRefine(mode: 'brush' | 'color') {
-  if (refineDisabled.value || studio.preparation.activeModule !== 'multi-color') return;
+  if (refineDisabled.value || inSegment.value || baseActive.value) return;
   if (refineMode.value === mode) { finishRefine(); return; }
   const contentId = studio.content!.id;
   preparingRefine.value = true;
   try {
     returnToPlan();
     if (!studio.refinement) await studio.prepareRefinement();
-    if (!studio.refinement || studio.content?.id !== contentId || studio.preparation.activeModule !== 'multi-color') return;
+    if (!studio.refinement || studio.content?.id !== contentId || inSegment.value || baseActive.value) return;
     pickerActive.value = false;
     studio.clearSelection(); studio.selectionScope = 'color';
     studio.settings.tool = mode === 'brush' ? 'brush' : 'fill';
   } finally { preparingRefine.value = false; }
 }
 function finishRefine() { closeAddPlan(); pickerActive.value = false; studio.settings.tool = 'orbit'; studio.clearSelection(); }
+function closeInlineRefine() {
+  const trigger = refineMode.value === 'brush' ? brushButton.value : fillButton.value;
+  finishRefine();
+  trigger?.focus({ preventScroll: true });
+}
 function focusPlanFilament() {
   const row = Array.from(planSection.value?.querySelectorAll<HTMLButtonElement>('.plan-row') ?? []).find(button => button.dataset.materialId === studio.selected?.id);
   row?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); row?.focus({ preventScroll: true });
 }
-function toggleLibrary() { myFilamentsOpen.value = !myFilamentsOpen.value; }
-function dismissInvite(addFilaments = false) {
-  inviteDialog.value = false;
-  if (addFilaments) myFilamentsOpen.value = true;
-  try { window.sessionStorage.setItem('tripo-filament-invite-seen', '1'); } catch { /* storage can be unavailable */ }
+function finishAutoFix() {
+  printabilityReady.value = true;
+  matchSettingsOpen.value = true;
+}
+
+function resetPrintDemo() {
+  finishRefine();
+  studio.clearPlanHighlight();
+  printabilityReady.value = false;
+  printView.value = null;
+  matchSettingsOpen.value = false;
+  myFilamentsOpen.value = false;
+  pendingRegenerate.value = false;
+  printPanel.value?.resetDemo();
 }
 
 // Old saved projects may still be in the removed standalone material preview.
 watch(() => studio.settings.workflow, workflow => { if (workflow === 'validation') returnToPlan(); }, { immediate: true });
-watch(() => studio.content?.id, finishRefine);
+watch([inPrint, () => studio.content?.id], resetPrintDemo);
 watch(() => [studio.settings.tool, studio.preparation.activeModule], () => { pickerActive.value = false; closeAddPlan(); });
 
 async function uploadFiles(event: Event) {
@@ -185,11 +225,15 @@ function shortcut(event: KeyboardEvent) {
   if (event.defaultPrevented || baseActive.value) return;
   if (event.key === 'Escape' && pickerActive.value) { event.preventDefault(); pickerActive.value = false; return; }
   if (event.key === 'Escape' && addPlanOpen.value) { event.preventDefault(); closeAddPlan(); return; }
-  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
-  if (event.key === 'Escape') studio.clearPlanHighlight();
-  if (event.key === 'Escape' && !inSegment.value && refineMode.value) {
-    finishRefine();
+  if (event.key === 'Escape' && inPrint.value && refineMode.value) {
+    event.preventDefault();
+    studio.clearPlanHighlight();
+    closeInlineRefine();
+    return;
   }
+  if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || (event.target as HTMLElement)?.isContentEditable) return;
+  if (inSegment.value && segmentation.curve.active && (event.ctrlKey || event.metaKey) && event.key === 'z') { event.preventDefault(); if (event.shiftKey) segmentation.curve.redo(); else segmentation.curve.undo(); return; }
+  if (event.key === 'Escape') studio.clearPlanHighlight();
   if ((event.ctrlKey || event.metaKey) && event.key === 'z') { event.preventDefault(); if (inSegment.value) { if (event.shiftKey) segmentation.redo(); else segmentation.undo(); } else if (!addPlanOpen.value && !studio.busy && studio.undoCount) void studio.undo(); }
 }
 
@@ -200,46 +244,13 @@ function leave(event: BeforeUnloadEvent) {
   }
 }
 
-function updateCompareSplit(event: PointerEvent) {
-  if (!compareDragging.value || !canvasArea.value) return;
-  const rect = canvasArea.value.getBoundingClientRect();
-  studio.settings.compareSplit = Math.min(0.8, Math.max(0.2, (event.clientX - rect.left) / rect.width));
-}
-
-function startCompareDrag(event: PointerEvent) {
-  if (inMultiColor.value || studio.settings.mode !== 'compare') return;
-  compareDragging.value = true;
-  (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-  updateCompareSplit(event);
-}
-
-function stopCompareDrag() {
-  compareDragging.value = false;
-}
-
-type ViewMode = 'original' | 'print' | 'compare';
-
-function modeTitle(mode: ViewMode) {
-  return mode === 'original' ? t('Original model', '原模型') : mode === 'print' ? t('Preview', '分色预览') : t('Compare views', '对比视图');
-}
-
-function modeDescription(mode: ViewMode) {
-  return mode === 'original'
-    ? t('Show the imported model with its source materials.', '显示保留原始材质的导入模型。')
-    : mode === 'print'
-      ? t('Show the material assignments and print appearance.', '显示材质分配和打印外观。')
-      : t('Drag the divider to compare the original model and color preview side by side.', '拖动分割线，左右对比原模型与分色预览。');
-}
-
 onMounted(() => {
   locale.restore();
   try {
     const saved = window.localStorage.getItem('tripo-owned-filaments');
     if (saved) { const ids: unknown = JSON.parse(saved); if (Array.isArray(ids)) ownedIds.value = [...new Set(ids.filter((id): id is string => typeof id === 'string'))]; }
   } catch { /* ignore unavailable local storage */ }
-  void studio.initialize().then(() => {
-    if (studio.preparation.activeModule === 'multi-color' && !ownedIds.value.length && !window.sessionStorage.getItem('tripo-filament-invite-seen')) inviteDialog.value = true;
-  });
+  void studio.initialize();
   window.addEventListener('keydown', shortcut);
   window.addEventListener('beforeunload', leave);
 });
@@ -286,6 +297,7 @@ onBeforeUnmount(() => {
 
     <div class="studio-body" :class="{ 'studio-body-print': !baseActive && studio.preparation.activeModule === 'print', 'studio-body-base': baseActive }">
       <aside class="studio-left-shell">
+        <button class="workspace-switcher" type="button" disabled><span>3D Printing Workspace <em>New</em></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 8h15l-4-4M20 16H5l4 4" /></svg></button>
         <nav class="studio-left-menu" aria-label="Studio tools">
           <button class="studio-menu-item" type="button" disabled :title="t('Image · Coming soon', 'Image · 暂未开放')">
             <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8" /><circle cx="8" cy="9" r="1.5" fill="currentColor" stroke="none" /><path d="m4 18 5-5 4 4 3-3 5 5M18 2l1.3 3.7L23 7l-3.7 1.3L18 12l-1.3-3.7L13 7l3.7-1.3Z" /></svg>
@@ -293,97 +305,104 @@ onBeforeUnmount(() => {
           </button>
           <button class="studio-menu-item" type="button" disabled :title="t('Model · Coming soon', 'Model · 暂未开放')"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m9 6 2.7 6.3L18 15l-6.3 2.7L9 24l-2.7-6.3L0 15l6.3-2.7ZM19 0l1.5 4.5L25 6l-4.5 1.5L19 12l-1.5-4.5L13 6l4.5-1.5Z" transform="translate(1 0) scale(.88)" /></svg><span>Model</span></button>
           <button class="studio-menu-item" :class="{ active: !baseActive && inSegment }" type="button" :disabled="studio.busy || segmentation.busy || !studio.content" :aria-current="!baseActive && inSegment ? 'page' : undefined" aria-controls="segment-panel" :title="tr('模型拆分')" @click="navigateModule('segment')"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 22 7 12 12 2 7ZM2 10l8.5 4.3V23L2 18.5Zm20 0-8.5 4.3V23l8.5-4.5Z" /></svg><span>Segment</span></button>
-          <button class="studio-menu-item" :class="{ active: !baseActive && studio.preparation.activeModule === 'multi-color' }" type="button" :aria-current="!baseActive && studio.preparation.activeModule === 'multi-color' ? 'page' : undefined" aria-controls="multicolor-panel" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" @click="navigateModule('multi-color')">
-            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10c0-2-1.5-2.7-3.5-2.7H17a2 2 0 0 1-2-2V5c0-1.7-1-3-3-3Z" /><circle cx="7" cy="9" r="1" /><circle cx="7" cy="15" r="1" /><circle cx="12" cy="18" r="1" /><circle cx="11" cy="6" r="1" /></svg>
-            <span>Multi-color</span>
-          </button>
-          <button class="studio-menu-item" :class="{ active: !baseActive && studio.preparation.activeModule === 'print' }" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" :aria-current="!baseActive && studio.preparation.activeModule === 'print' ? 'page' : undefined" aria-controls="print-preparation-panel" @click="navigateModule('print')">
-            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h18M6 3v16H3v3h18v-3h-3V3M9 4v4h6V4M12 8v3M6 19h12" /><path d="m12 12 3 1.5v3L12 18l-3-1.5v-3Zm0 3v3m-3-4.5 3 1.5 3-1.5" /></svg>
-            <span>Print</span>
-          </button>
+          <button class="studio-menu-item" type="button" disabled title="Joint"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="4" /><path d="m5 5 4 4m6 6 4 4M5 19l4-4m6-6 4-4" /></svg><span>Joint</span></button>
           <button class="studio-menu-item" :class="{ active: baseActive }" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || preparingRefine" :aria-current="baseActive ? 'page' : undefined" aria-controls="base-processing-panel" :title="t('Base processing', '底面处理')" @click="openBase">
-            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><path d="M1 10h22M5 10l-3 5m8-5-3 5m8-5-3 5m8-5-3 5" /></svg>
-            <span>{{ t('Base', '底面处理') }}</span>
+            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="7" rx="9" ry="4" /><path d="M3 7v9c0 5 18 5 18 0V7M3 12c0 5 18 5 18 0M8 16v4m8-4v4" /></svg>
+            <span>Base</span>
           </button>
+          <button class="studio-menu-item" :class="{ active: !baseActive && !inSegment }" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" :aria-current="!baseActive && !inSegment ? 'page' : undefined" aria-controls="print-preparation-panel" @click="navigateModule('print')">
+            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h18M6 3v16H3v3h18v-3h-3V3M9 4v4h6V4M12 8v3M6 19h12" /><path d="m12 12 3 1.5v3L12 18l-3-1.5v-3Zm0 3v3m-3-4.5 3 1.5 3-1.5" /></svg>
+            <span>3D Print</span>
+          </button>
+          <button class="studio-menu-item" type="button" disabled title="More"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="6" height="6" rx="1" /><rect x="15" y="3" width="6" height="6" rx="1" /><rect x="3" y="15" width="6" height="6" rx="1" /><path d="M17 13h2v4h4v2h-4v4h-2v-4h-4v-2h4Z" /></svg><span>More</span></button>
           <span class="studio-menu-spacer" />
         </nav>
 
         <BasePanel v-if="baseActive" :tool="base" />
         <SegmentPanel v-else-if="inSegment" :seg="segmentation" />
-        <PrintPreparation v-else-if="studio.preparation.activeModule === 'print'" />
-        <section v-else id="multicolor-panel" class="studio-left-panel multicolor-panel">
-          <div class="studio-panel-title">
-            <svg class="multicolor-heading-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="M12 2a10 10 0 1 0 10 10c0-2-1.5-2.7-3.5-2.7H17a2 2 0 0 1-2-2V5c0-1.7-1-3-3-3Z" /><circle cx="7" cy="9" r="1" /><circle cx="7" cy="15" r="1" /><circle cx="12" cy="18" r="1" /><circle cx="11" cy="6" r="1" /></svg>
-            <h1>{{ t('Multicolor Print', '多色打印') }}</h1>
-          </div>
-          <div v-if="studio.preparation.origin === 'print'" class="prep-editor-back-row">
-            <button class="prep-editor-back" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing" @click="navigateModule('print')">{{ tr("← 返回打印准备") }}</button>
-          </div>
-          <div class="studio-panel-scroll">
-            <section class="multicolor-library-card" :aria-label="t('My filaments', '我的耗材')">
-              <button class="filament-library-card" type="button" :aria-expanded="myFilamentsOpen" aria-controls="my-filaments-panel" @click="toggleLibrary">
-                <span class="multicolor-library-heading"><strong>{{ t('My filaments', '我的耗材') }}</strong><small>{{ t(`${ownedMaterials.length} Saved`, `${ownedMaterials.length} 已保存`) }}</small><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="m6 4 4 4-4 4" /></svg></span>
-                <span class="filament-swatches"><i v-for="material in ownedMaterials.slice(0, 4)" :key="material.id" :style="{ backgroundColor: materialHex(material) }" /><span v-if="ownedMaterials.length > 4" class="multicolor-more-colors">+{{ ownedMaterials.length - 4 }}</span><span v-if="!ownedMaterials.length" class="multicolor-empty-library">{{ t('Add your filaments', '添加我的耗材') }}</span></span>
+        <PrintPreparation v-else ref="printPanel" @repair-complete="finishAutoFix">
+          <section class="print-multicolor" :aria-label="t('Multicolor', '多色')">
+            <h2>{{ t('Multicolor', '多色') }}</h2>
+            <div class="match-card">
+              <button class="match-summary" type="button" :aria-expanded="matchSettingsOpen" aria-controls="match-settings" :disabled="!printabilityReady || matchingFilaments" @click="matchSettingsOpen = !matchSettingsOpen">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="8" r="5" /><circle cx="8" cy="15" r="5" /><circle cx="16" cy="15" r="5" /></svg>
+                <span>{{ t('Match Filaments', '匹配耗材') }}</span>
+                <svg class="match-chevron" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="m4 6 4 4 4-4" /></svg>
               </button>
-              <label class="multicolor-owned-toggle"><span>{{ t('Use mine first', '优先使用我的耗材') }}</span><input :checked="preferOwned && !!ownedMaterials.length" type="checkbox" role="switch" :disabled="!ownedMaterials.length" :title="!ownedMaterials.length ? t('Add your filaments to enable this option.', '添加耗材后可启用此选项。') : undefined" @change="preferOwned = ($event.target as HTMLInputElement).checked"></label>
-            </section>
-            <section class="multicolor-separation" :aria-label="t('Color separation', '分色')">
-              <div class="multicolor-parameter">
-                <label for="multicolor-count-range">{{ t('Filament count', '耗材数量') }}</label>
-                <div class="multicolor-slider-row">
-                  <input id="multicolor-count-range" v-model.number="studio.colorCount" class="multicolor-range" type="range" min="1" max="12" step="1" :style="separationRangeStyle(studio.colorCount, 1, 12)" :disabled="studio.busy || segmentation.busy || segmentation.editing">
-                  <input v-model.number="studio.colorCount" class="multicolor-value" type="number" min="1" max="12" step="1" :aria-label="t('Filament count value', '耗材数量数值')" :disabled="studio.busy || segmentation.busy || segmentation.editing" @change="normalizeColorCount" @keydown.enter="($event.target as HTMLInputElement).blur()">
+              <div v-show="matchSettingsOpen" id="match-settings" class="match-settings">
+                <label class="multicolor-owned-toggle">
+                  <span>{{ t('Use my filaments first', '优先使用我的耗材') }}</span>
+                  <input :checked="preferOwned && !!ownedMaterials.length" type="checkbox" role="switch" :disabled="!ownedMaterials.length || studio.busy" :title="!ownedMaterials.length ? t('Add your filaments to enable this option.', '添加耗材后可启用此选项。') : undefined" @change="preferOwned = ($event.target as HTMLInputElement).checked">
+                </label>
+                <button class="match-library" type="button" :aria-expanded="myFilamentsOpen" aria-controls="my-filaments-panel" :aria-label="t('My filaments', '我的耗材')" @click="myFilamentsOpen = true">
+                  <span class="filament-swatches">
+                    <i v-for="material in ownedMaterials.slice(0, 4)" :key="material.id" :style="{ backgroundColor: materialHex(material) }" />
+                    <span v-if="ownedMaterials.length > 4">+{{ ownedMaterials.length - 4 }}</span>
+                    <span v-if="!ownedMaterials.length">{{ t('My filaments', '我的耗材') }}</span>
+                  </span>
+                  <span class="saved-filaments">{{ t(`${ownedMaterials.length} Saved`, `${ownedMaterials.length} 已保存`) }} <span aria-hidden="true">›</span></span>
+                </button>
+                <div class="match-count-row">
+                  <label for="multicolor-count">{{ t('Filament count', '耗材数量') }}</label>
+                  <div class="match-count">
+                    <button type="button" :aria-label="t('Decrease filament count', '减少耗材数量')" :disabled="studio.busy || studio.colorCount <= 1" @click="studio.colorCount--">−</button>
+                    <input id="multicolor-count" v-model.number="studio.colorCount" type="number" min="1" max="12" step="1" :disabled="studio.busy" @change="normalizeColorCount" @keydown.enter="($event.target as HTMLInputElement).blur()">
+                    <button type="button" :aria-label="t('Increase filament count', '增加耗材数量')" :disabled="studio.busy || studio.colorCount >= 12" @click="studio.colorCount++">+</button>
+                  </div>
                 </div>
-              </div>
-              <div class="multicolor-parameter">
-                <div class="multicolor-detail-label"><label for="multicolor-detail-range">{{ t('Detail', '细节') }}</label><ModuleTooltip :title="t('Color detail', '分色细节')" :description="t('Higher values preserve finer color details. Matching may take longer.', '数值越高，保留的颜色细节越多，匹配可能需要更长时间。')" side="right"><button class="multicolor-help" type="button" :aria-label="t('About color detail', '了解分色细节')"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><circle cx="8" cy="8" r="6.5" /><path d="M6.4 6a1.7 1.7 0 0 1 3.3.5c0 1.4-1.7 1.3-1.7 2.5M8 11v.2" /></svg></button></ModuleTooltip></div>
-                <div class="multicolor-slider-row">
-                  <input id="multicolor-detail-range" v-model.number="studio.precision" class="multicolor-range" type="range" min="1" max="6" step="1" :style="separationRangeStyle(studio.precision, 1, 6)" :disabled="studio.busy || segmentation.busy || segmentation.editing">
-                  <input v-model.number="studio.precision" class="multicolor-value" type="number" min="1" max="6" step="1" :aria-label="t('Detail value', '细节数值')" :disabled="studio.busy || segmentation.busy || segmentation.editing" @change="normalizeDetail" @keydown.enter="($event.target as HTMLInputElement).blur()">
+                <div class="multicolor-parameter">
+                  <div class="multicolor-detail-label"><label for="multicolor-detail-range">{{ t('Detail', '细节') }}</label><ModuleTooltip :title="t('Color detail', '分色细节')" :description="t('Higher values preserve finer color details. Matching may take longer.', '数值越高，保留的颜色细节越多，匹配可能需要更长时间。')" side="right"><button class="multicolor-help" type="button" :aria-label="t('About color detail', '了解分色细节')"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true"><circle cx="8" cy="8" r="6.5" /><path d="M6.4 6a1.7 1.7 0 0 1 3.3.5c0 1.4-1.7 1.3-1.7 2.5M8 11v.2" /></svg></button></ModuleTooltip></div>
+                  <div class="multicolor-slider-row">
+                    <input id="multicolor-detail-range" v-model.number="studio.precision" class="multicolor-range" type="range" min="1" max="6" step="1" :style="separationRangeStyle(studio.precision, 1, 6)" :disabled="studio.busy || segmentation.busy || segmentation.editing">
+                    <input v-model.number="studio.precision" class="multicolor-value" type="number" min="1" max="6" step="1" :aria-label="t('Detail value', '细节数值')" :disabled="studio.busy || segmentation.busy || segmentation.editing" @change="normalizeDetail" @keydown.enter="($event.target as HTMLInputElement).blur()">
+                  </div>
                 </div>
+                <button class="print-primary multicolor-match" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" @click="requestGenerate"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="currentColor" /><path d="m5.5 7 2.3 1.5L10 5.5l2.2 3L14.5 7l-.9 6h-7.2ZM7 15h6" fill="white" stroke="white" stroke-width="1.1" stroke-linejoin="round" /></svg>{{ matchingFilaments ? t('Matching…', '匹配中…') : t('Match Filaments', '匹配耗材') }}</button>
               </div>
-              <button class="print-primary multicolor-match" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" @click="requestGenerate"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="9" fill="currentColor" /><path d="m5.5 7 2.3 1.5L10 5.5l2.2 3L14.5 7l-.9 6h-7.2ZM7 15h6" fill="#f9cf00" stroke="#f9cf00" stroke-width="1.1" stroke-linejoin="round" /></svg>{{ studio.busy ? t('Matching…', '匹配中…') : t('Match Filaments', '匹配耗材') }}</button>
-            </section>
-            <section v-if="studio.regions.length" ref="planSection" class="multicolor-filament-list plan-section">
-              <h2>{{ t('Filament List', '耗材列表') }}</h2>
+            </div>
+            <section v-if="displayedPrintView === 'print' && studio.planFilaments.length" ref="planSection" class="multicolor-filament-list plan-section" :aria-label="t('Filament List', '耗材列表')">
               <button v-for="item in studio.planFilaments" :key="item.material.id" type="button" class="plan-row" :data-material-id="item.material.id" :class="{ active: studio.highlightedFilamentId === item.material.id }" :aria-pressed="studio.highlightedFilamentId === item.material.id" :disabled="studio.busy" :title="`${materialName(item.material)} · ${isOwned(item.material) ? t('In My filaments', '已在我的耗材中') : t('Not in My filaments', '未在我的耗材中')}`" @click="selectPlan(item.indices[0]!)">
                 <i :style="{ background: materialHex(item.material) }" />
                 <span class="plan-filament-name"><strong>{{ tr(materialName(item.material)) }}</strong><small>{{ tr(filamentSubtitle(item.material, t('Custom', '自定义'))) }}</small></span>
                 <svg v-if="isOwned(item.material)" class="multicolor-owned-check" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" role="img" :aria-label="t('In My filaments', '已在我的耗材中')"><path d="m4 10 4 4 8-8" /></svg>
               </button>
             </section>
-          </div>
-          <footer class="prep-editor-footer">
-            <template v-if="studio.preparation.origin === 'print'">
-              <p>{{ tr(studio.prepSaving ? '正在保存…' : studio.prepSaveError ? '草稿保存失败，请重试' : studio.prepDirty ? '草稿待保存' : '草稿已保存 · 完成后确认分色') }}</p>
-              <button v-if="studio.prepSaveError" class="prep-editor-back" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing" @click="studio.savePreparation">{{ tr("重试保存") }}</button>
-              <button class="print-primary" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" @click="studio.completePrintColors">{{ tr("完成并返回打印准备") }}</button>
-            </template>
-            <button v-else class="prep-editor-back prep-editor-forward" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" @click="navigateModule('print')">{{ tr("前往打印准备 →") }}</button>
-          </footer>
-          <MyFilaments v-if="myFilamentsOpen" v-model:owned-ids="ownedIds" :catalog="studio.allMaterials" :busy="studio.busy" :add-filament="studio.addFilament" @close="myFilamentsOpen = false" />
-          <div v-if="pendingRegenerate" class="regenerate-dialog"><strong>{{ t('Replace your refinements?', '重新分色会替换精修结果？') }}</strong><p>{{ t('Generating a new color plan resets your color refinements.', '重新生成分色方案会重置精修结果。') }}</p><button type="button" class="print-primary" @click="confirmGenerate">{{ t('Match Filaments', '重新分色') }}</button><button type="button" class="popover-done" @click="pendingRegenerate = false">{{ t('Keep editing', '继续编辑') }}</button></div>
-        </section>
+            <div v-if="printabilityReady && studio.preparation.origin === 'print'" class="prep-color-draft">
+              <p role="status">{{ tr(studio.prepSaving ? '正在保存…' : studio.prepSaveError ? '草稿保存失败，请重试' : studio.prepDirty ? '草稿待保存' : '草稿已保存 · 完成后确认分色') }}</p>
+              <button v-if="studio.prepSaveError" type="button" :disabled="studio.busy" @click="studio.savePreparation">{{ tr('重试保存') }}</button>
+              <button class="print-primary" type="button" :disabled="studio.busy || !studio.content" @click="studio.completePrintColors">{{ t('Confirm colors', '确认分色') }}</button>
+            </div>
+          </section>
+          <template #dialogs>
+            <MyFilaments v-if="myFilamentsOpen" v-model:owned-ids="ownedIds" :catalog="studio.allMaterials" :busy="studio.busy" :add-filament="studio.addFilament" @close="myFilamentsOpen = false" />
+            <div v-if="pendingRegenerate" class="regenerate-dialog"><strong>{{ t('Replace your refinements?', '重新分色会替换精修结果？') }}</strong><p>{{ t('Generating a new color plan resets your color refinements.', '重新生成分色方案会重置精修结果。') }}</p><button type="button" class="print-primary" @click="confirmGenerate">{{ t('Match Filaments', '重新分色') }}</button><button type="button" class="popover-done" @click="pendingRegenerate = false">{{ t('Keep editing', '继续编辑') }}</button></div>
+          </template>
+        </PrintPreparation>
       </aside>
 
       <section class="studio-viewer-shell">
-        <div ref="canvasArea" class="studio-viewer">
-          <ClientOnly><ModelViewport v-show="!inSegment && !baseActive" ref="viewport" :content="studio.content" :display="studio.display" :surfaces="studio.surfaces" :settings="studio.viewportSettings" :validation-surface="studio.validationSurface" :selection="studio.selection" :fill-preview="studio.fillPreview" :plan-highlight="studio.planHighlight" :busy="studio.busy" :picker="pickerActive" :editing-blocked="addPlanOpen" @hover="studio.previewFill" @select="studio.selectRefinement" @pick="pickRefinement" @error="studio.report" @stroke="studio.stroke" @fill="studio.fill" /></ClientOnly>
+        <div class="studio-viewer">
+          <ClientOnly><ModelViewport v-show="inPrint" ref="viewport" :content="studio.content" :display="studio.display" :surfaces="studio.surfaces" :settings="printViewportSettings" :validation-surface="studio.validationSurface" :selection="studio.selection" :fill-preview="studio.fillPreview" :plan-highlight="studio.planHighlight" :busy="studio.busy" :picker="pickerActive" :editing-blocked="addPlanOpen" @hover="studio.previewFill" @select="studio.selectRefinement" @pick="pickRefinement" @error="studio.report" @stroke="studio.stroke" @fill="studio.fill" /></ClientOnly>
           <ClientOnly><SegmentViewport v-if="!baseActive && inSegment && studio.content" :key="studio.content.id" :content="studio.content" :seg="segmentation" /></ClientOnly>
           <ClientOnly><BaseViewport v-if="baseActive" :tool="base" /></ClientOnly>
-          <template v-if="!inSegment && !baseActive">
-          <div class="viewer-mode-bar">
-            <div v-if="!inMultiColor" class="studio-segmented viewer-modes" role="group" :aria-label="t('Model appearance', '模型外观')"><ModuleTooltip v-for="mode in (['original', 'print', 'compare'] as const)" :key="mode" :title="tr(modeTitle(mode))" :description="modeDescription(mode)" side="bottom"><button type="button" :class="{ active: studio.settings.mode === mode }" :aria-pressed="studio.settings.mode === mode" @click="studio.settings.mode = mode">{{ tr(mode === 'original' ? t('Original', '原模型') : mode === 'print' ? t('Preview', '预览') : t('Compare', '对比')) }}</button></ModuleTooltip></div>
-            <dl class="viewer-model-stats" :aria-label="t('Model statistics', '模型信息')">
-              <div><dt>{{ t('Topology', '拓扑') }}</dt><dd>{{ t('Triangle', '三角形') }}</dd></div>
-              <div><dt>{{ t('Faces', '面数') }}</dt><dd>{{ modelFaces }} / {{ modelFaces }}</dd></div>
-              <div><dt>{{ t('Vertices', '顶点数') }}</dt><dd>{{ modelVertices }} / {{ modelVertices }}</dd></div>
-            </dl>
+          <WorkspaceViewTools :faces="modelFaces" :vertices="modelVertices">
+            <SegmentPartList v-if="!baseActive && inSegment && segmentation.displayPlan && !segmentation.editing" :key="studio.content?.id" :seg="segmentation" />
+          </WorkspaceViewTools>
+          <template v-if="inPrint">
+          <div v-if="printView !== null && !refineMode" class="viewer-mode-bar">
+            <div class="studio-segmented viewer-modes" role="group" :aria-label="t('Model appearance', '模型外观')">
+              <ModuleTooltip :title="t('Original model', '原模型')" :description="t('Show the imported model with its source materials.', '显示保留原始材质的导入模型。')" side="bottom">
+                <button type="button" :class="{ active: printView === 'original' }" :aria-pressed="printView === 'original'" @click="printView = 'original'">{{ t('Original', '原模型') }}</button>
+              </ModuleTooltip>
+              <ModuleTooltip :title="t('Preview', '分色预览')" :description="t('Show the material assignments and print appearance.', '显示材质分配和打印外观。')" side="bottom">
+                <button type="button" :class="{ active: printView === 'print' }" :aria-pressed="printView === 'print'" @click="printView = 'print'">{{ t('Preview', '预览') }}</button>
+              </ModuleTooltip>
+            </div>
           </div>
 
-          <ModuleTooltip v-if="!inMultiColor && studio.settings.mode === 'compare'" :title="t('Compare divider', '对比分割线')" :description="t('Drag left or right to compare the original model and color preview. The split is kept between 20% and 80%.', '向左或向右拖动，比较原模型与分色预览。分割位置限制在 20% 到 80%。')" side="bottom"><div class="compare-divider" :style="{ left: `${studio.settings.compareSplit * 100}%` }" role="slider" aria-label="Compare split" :aria-valuenow="Math.round(studio.settings.compareSplit * 100)" aria-valuemin="20" aria-valuemax="80" tabindex="0" @pointerdown="startCompareDrag" @pointermove="updateCompareSplit" @pointerup="stopCompareDrag" @pointercancel="stopCompareDrag"><span>{{ t('Original', '原模型') }}</span><i /><span>{{ t('Preview', '预览') }}</span></div></ModuleTooltip>
-
-          <div class="viewer-controls">
+          <details class="viewer-controls legacy-viewer-controls">
+          <summary :title="t('More viewport controls', '更多视图工具')" :aria-label="t('More viewport controls', '更多视图工具')">•••</summary>
+          <div class="legacy-viewer-content">
           <div class="viewer-gizmo">
             <Popover>
               <PopoverTrigger class="gizmo-button"><Tooltip><TooltipTrigger><Icon icon="i-tripo:env" /></TooltipTrigger><TooltipContent side="left">{{ t('Environment', '环境光') }}</TooltipContent></Tooltip></PopoverTrigger>
@@ -408,96 +427,235 @@ onBeforeUnmount(() => {
           </Popover>
           <button class="viewer-round-button viewer-undo" type="button" :disabled="studio.busy || !studio.undoCount" :aria-label="t('Undo', '撤销')" :title="t('Undo', '撤销')" @click="studio.undo"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5v5h5M4.5 9a8 8 0 1 1-.3 6M12 7v5l3 2" /></svg><i v-if="studio.undoCount" class="viewer-undo-dot" /></button>
           </div>
+          </details>
           <div v-if="studio.busy" class="progress-card" role="status"><span class="spinner" /><strong>{{ t('Processing model', '正在处理模型') }}</strong><small>{{ tr(studio.status) }}</small><div class="progress-track"><i :style="{ width: `${Math.max(5, studio.progress * 100)}%` }" /></div></div>
           <div v-if="studio.failure" role="alert" class="workspace-error"><span>{{ tr(studio.failure) }}</span><button type="button" aria-label="Dismiss error" @click="studio.failure = ''"><Icon icon="i-tripo:close" /></button></div>
           <details v-if="studio.warnings.length" class="warnings"><summary>{{ tr(studio.warnings.length) }} {{ t('import notes', '条导入提示') }}</summary><p v-for="warning in studio.warnings" :key="warning">{{ tr(warning) }}</p></details>
 
-          <div v-if="studio.preparation.activeModule === 'multi-color'" class="print-tools">
-            <div v-if="refineMode" class="refine-toolbar" role="toolbar" :aria-label="t('Color refinement tools', '分色精修工具')">
-              <div class="add-plan-anchor">
-                <button class="toolbar-icon" type="button" :class="{ active: addPlanOpen }" :aria-expanded="addPlanOpen" aria-haspopup="dialog" :disabled="refineDisabled" :title="t('Add filament', '添加耗材')" :aria-label="t('Add filament', '添加耗材')" @click="toggleAddPlan"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14" /></svg></button>
-                <AddPlanFilament v-if="addPlanOpen" :catalog="studio.allMaterials" :owned-ids="ownedIds" :plan="paletteFilaments.map(item => item.material)" :slot-count="studio.regions.length" :current="studio.selected" :busy="studio.busy" :add="studio.addPlanFilament" @close="closeAddPlan" />
+          <div class="print-tools">
+            <div v-if="printView !== null" class="print-toolbar" role="group" :aria-label="t('Multicolor tools', '多色工具')">
+              <div class="print-tool-group">
+                <button class="toolbar-icon" type="button" :disabled="studio.busy || !studio.undoCount" :title="t('Undo', '撤销')" :aria-label="t('Undo', '撤销')" @click="studio.undo">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.undo" /></svg>
+                </button>
+                <span class="toolbar-divider" />
+                <button ref="brushButton" class="toolbar-icon" type="button" :class="{ active: refineMode === 'brush' }" :aria-pressed="refineMode === 'brush'" :disabled="refineDisabled" :title="t('Brush', '画笔')" :aria-label="t('Brush', '画笔')" @click="startRefine('brush')">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.brush" /></svg>
+                </button>
+                <Tooltip>
+                  <TooltipTrigger as-child>
+                    <button ref="fillButton" class="toolbar-icon" type="button" :class="{ active: refineMode === 'color' }" :aria-pressed="refineMode === 'color'" :disabled="refineDisabled" :aria-label="t('Color fill', '色块填充')" @click="startRefine('color')">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.bucket" /></svg>
+                    </button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">{{ t('Choose a filament, then click a region to fill', '选择耗材，点击色块填充') }}</TooltipContent>
+                </Tooltip>
               </div>
-              <button class="toolbar-icon refine-picker" type="button" :class="{ active: pickerActive }" :aria-pressed="pickerActive" :disabled="refineDisabled" :title="t('Pick assigned filament', '吸取已分配耗材')" :aria-label="t('Pick assigned filament', '吸取已分配耗材')" @click="togglePicker"><svg viewBox="0 0 24 24"><path :d="refineIcons.picker" /></svg></button>
-              <button class="refine-current-color" type="button" :title="materialName(studio.selected)" :aria-label="t('Choose from plan filaments', '从方案耗材选色')" @click="focusPlanFilament"><i :style="{ background: studio.selected ? materialHex(studio.selected) : '#888' }" /></button>
-              <span class="toolbar-divider" />
-              <template v-if="refineMode === 'brush'">
-                <svg class="brush-size-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 16c1-12 6-13 5-3s4 7 6-1 5-10 7-5" /></svg>
-                <input v-model.number="brushSize" class="refine-size-slider" type="range" min="1" max="100" :disabled="studio.busy" :aria-label="t('Brush size', '笔刷大小')">
-                <input v-model.number="brushSize" class="refine-size-number" type="number" min="1" max="100" :disabled="studio.busy" :aria-label="t('Brush size value', '笔刷大小数值')">
-              </template>
-              <button class="toolbar-icon" type="button" :title="t('Close tools', '关闭工具')" :aria-label="t('Close tools', '关闭工具')" @click="finishRefine"><svg viewBox="0 0 24 24"><path :d="refineIcons.close" /></svg></button>
+              <Transition name="inline-refine">
+                <div v-if="refineMode" class="inline-refine" role="group" :aria-label="t('Color refinement settings', '分色精修设置')">
+                  <div class="print-tool-group inline-refine-controls">
+                    <span class="toolbar-divider" />
+                    <button class="toolbar-icon" type="button" :class="{ active: addPlanOpen }" :aria-expanded="addPlanOpen" aria-haspopup="dialog" :disabled="refineDisabled" :title="t('Add filament', '添加耗材')" :aria-label="t('Add filament', '添加耗材')" @click="toggleAddPlan">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+                    </button>
+                    <button class="toolbar-icon" type="button" :class="{ active: pickerActive }" :aria-pressed="pickerActive" :disabled="refineDisabled" :title="t('Pick assigned filament', '吸取已分配耗材')" :aria-label="t('Pick assigned filament', '吸取已分配耗材')" @click="togglePicker">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.picker" /></svg>
+                    </button>
+                    <button class="toolbar-icon refine-current-color" type="button" :title="materialName(studio.selected)" :aria-label="t('Choose from plan filaments', '从方案耗材选色')" @click="focusPlanFilament">
+                      <i :style="{ background: studio.selected ? materialHex(studio.selected) : '#888' }" />
+                    </button>
+                    <div v-if="refineMode === 'brush'" class="refine-size">
+                      <span class="toolbar-divider" />
+                      <input v-model.number="brushSize" class="refine-size-slider" type="range" min="1" max="100" :disabled="studio.busy" :aria-label="t('Brush size', '笔刷大小')">
+                      <input v-model.number="brushSize" class="refine-size-number" type="number" min="1" max="100" :disabled="studio.busy" :aria-label="t('Brush size value', '笔刷大小数值')">
+                    </div>
+                    <button class="toolbar-icon" type="button" :title="t('Close tools', '关闭工具')" :aria-label="t('Close tools', '关闭工具')" @click="closeInlineRefine">
+                      <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.close" /></svg>
+                    </button>
+                  </div>
+                </div>
+              </Transition>
+              <div class="print-tool-group">
+                <span class="toolbar-divider" />
+                <button class="toolbar-action" type="button" :disabled="studio.busy || !studio.content || studio.saved" @click="studio.save">
+                  {{ t('Save', '保存') }}
+                </button>
+              </div>
+              <AddPlanFilament v-if="addPlanOpen && refineMode" :catalog="studio.allMaterials" :owned-ids="ownedIds" :plan="paletteFilaments.map(item => item.material)" :slot-count="studio.regions.length" :current="studio.selected" :busy="studio.busy" :add="studio.addPlanFilament" @close="closeAddPlan" />
             </div>
-            <div class="print-toolbar" role="toolbar" :aria-label="t('Multicolor tools', '多色打印工具栏')">
-              <button class="toolbar-icon" type="button" :disabled="studio.busy || !studio.undoCount" :title="t('Undo', '撤销')" :aria-label="t('Undo', '撤销')" @click="studio.undo"><svg viewBox="0 0 24 24"><path :d="refineIcons.undo" /></svg></button>
+
+            <div class="print-output-toolbar" role="group" :aria-label="t('Share and export', '分享和导出')">
+              <button class="toolbar-action" type="button" disabled :title="t('Sharing is not available in this demo', 'Demo 暂未接入分享')">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.share" /></svg>
+                {{ t('Share', '分享') }}
+              </button>
+              <button class="toolbar-action" type="button" disabled :title="t('Publishing is not available in this demo', 'Demo 暂未接入发布')">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.publish" /></svg>
+                {{ t('Publish', '发布') }}
+              </button>
               <span class="toolbar-divider" />
-              <button class="toolbar-icon" type="button" :class="{ active: refineMode === 'brush' }" :aria-pressed="refineMode === 'brush'" :disabled="refineDisabled" :title="t('Brush', '画笔')" :aria-label="t('Brush', '画笔')" @click="startRefine('brush')"><svg viewBox="0 0 24 24"><path :d="refineIcons.brush" /></svg></button>
-              <Tooltip><TooltipTrigger as-child><button class="toolbar-icon" type="button" :class="{ active: refineMode === 'color' }" :aria-pressed="refineMode === 'color'" :disabled="refineDisabled" :aria-label="t('Color fill', '色块填充')" @click="startRefine('color')"><svg viewBox="0 0 24 24"><path :d="refineIcons.bucket" /></svg></button></TooltipTrigger><TooltipContent side="top">{{ t('Choose a filament, then click a region to fill', '选择耗材，点击色块填充') }}</TooltipContent></Tooltip>
-              <span class="toolbar-divider" />
-              <button class="toolbar-primary" type="button" :disabled="studio.busy || !studio.content || studio.saved" @click="studio.save">{{ t('Save', '保存') }}</button>
-              <button class="toolbar-action" type="button" :disabled="studio.busy || !studio.content" @click="navigateModule('print')"><svg viewBox="0 0 24 24"><path :d="refineIcons.print" /></svg>{{ t('3D Print', '3D 打印') }}</button>
-              <span class="toolbar-divider" />
-              <button class="toolbar-primary" type="button" :disabled="studio.busy || !studio.display" @click="studio.export3mf"><svg viewBox="0 0 24 24"><path :d="refineIcons.export" /></svg>{{ t('Export', '导出') }}</button>
+              <button class="toolbar-action toolbar-primary" type="button" :disabled="studio.busy || !studio.display" @click="studio.export3mf">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path :d="refineIcons.export" /></svg>
+                {{ t('Export', '导出') }}
+              </button>
             </div>
           </div>
           </template>
         </div>
       </section>
 
-      <aside class="studio-right-shell" aria-hidden="true"><div class="studio-history-placeholder" /></aside>
+      <WorkspaceAssets />
     </div>
-    <div v-if="inviteDialog && !baseActive" class="print-invite-veil"><section class="print-invite"><div class="invite-icon"><Icon icon="i-tripo:segmentation" /></div><h2>{{ t('Print with what you own', '使用已有耗材打印') }}</h2><p>{{ t('Add your existing filaments by SKU or color. We will use compatible, close matches first.', '按 SKU 或颜色录入现有耗材，分色时会优先使用兼容的相近颜色。') }}</p><button type="button" class="print-primary" @click="dismissInvite(true)">{{ t('Add my filaments', '录入我的耗材') }}</button><button type="button" class="popover-done" @click="dismissInvite()">{{ t('Skip for now', '暂时跳过') }}</button></section></div>
   </main>
 </template>
 
 <style scoped>
-.header-language-toggle{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.header-language-toggle svg{width:14px;height:14px}.studio-shell:lang(en) .prep-editor-footer .print-primary{white-space:normal}
-.prep-editor-back-row{padding:0 20px 10px;flex:none}.prep-editor-footer{margin-top:auto;padding:12px 20px 16px;border-top:1px solid #ffffff14;flex:none}.prep-editor-back{display:block;border:0;background:none;color:#c5c6cb;font-size:11px;padding:5px 0 8px;cursor:pointer}.prep-editor-back:disabled{opacity:.45;cursor:not-allowed}.prep-editor-footer .print-primary{min-height:34px;font-size:11px}.prep-editor-footer p{font-size:10px;color:#94959c;line-height:1.5;margin:0 0 8px}.prep-editor-forward{width:100%;padding:8px 0;text-align:center}.prep-editor-back:focus-visible{outline:2px solid #ffd400;outline-offset:3px}
+.print-tools {
+  position: absolute;
+  z-index: 7;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  --tool-size: 34px;
+}
+.print-toolbar, .print-output-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 5px 8px;
+  border: 1px solid #ffffff0d;
+  border-radius: 28px;
+  background: #27282bf0;
+  color: #dedfe2;
+  box-shadow: 0 8px 28px #0003;
+  backdrop-filter: blur(16px);
+}
+.print-toolbar { position: relative; z-index: 1; }
+.print-tool-group, .refine-size { display: flex; align-items: center; gap: 3px; flex: none; }
+.toolbar-icon, .toolbar-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: var(--tool-size);
+  border-radius: 20px;
+}
+.toolbar-icon { width: var(--tool-size); }
+.toolbar-action { gap: 6px; padding: 0 10px; font-size: 12px; white-space: nowrap; }
+.toolbar-icon svg, .toolbar-action svg {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.toolbar-icon:hover:enabled, .toolbar-action:hover:enabled { background: #ffffff0d; color: #fff; }
+.toolbar-icon.active { background: #a18aff30; color: #d6c9ff; }
+.toolbar-icon:disabled { opacity: .35; }
+.toolbar-action:disabled { opacity: .55; }
+.toolbar-primary { padding: 0 14px; background: #5436e6; color: #fff; font-weight: 500; }
+.toolbar-primary:hover:enabled { background: #684aef; }
+.toolbar-divider { width: 1px; height: 18px; margin: 0 2px; flex: none; background: #ffffff1f; }
+.refine-current-color i {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  box-shadow: 0 0 0 1px #ffffff35;
+}
+.inline-refine { display: grid; grid-template-columns: 1fr; min-width: 0; }
+.inline-refine-controls { min-width: 0; }
+.inline-refine-enter-active, .inline-refine-leave-active {
+  overflow: hidden;
+  transition: grid-template-columns .16s ease, opacity .14s ease;
+}
+.inline-refine-enter-from, .inline-refine-leave-to { grid-template-columns: 0fr; opacity: 0; }
+.refine-size-slider {
+  width: clamp(40px, 13cqw, 92px);
+  margin: 0;
+  height: 24px;
+  accent-color: #b9a8ff;
+  cursor: pointer;
+}
+.refine-size-number {
+  width: 34px;
+  height: 26px;
+  padding: 0 3px;
+  border: 1px solid #ffffff15;
+  border-radius: 6px;
+  background: #17181c;
+  color: #f1f1f2;
+  text-align: center;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  appearance: textfield;
+}
+.refine-size-number::-webkit-inner-spin-button, .refine-size-number::-webkit-outer-spin-button { appearance: none; }
+.toolbar-icon:focus-visible, .toolbar-action:focus-visible, .refine-size input:focus-visible {
+  outline: 2px solid #b9a8ff;
+  outline-offset: -2px;
+}
+.print-toolbar :deep(.add-plan-panel) {
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: calc(100cqw - 24px);
+  max-height: min(620px, calc(100dvh - 275px));
+}
+@container (max-width: 440px) {
+  .print-tools { --tool-size: 28px; }
+  .print-toolbar, .print-output-toolbar { gap: 2px; padding: 4px 6px; }
+  .print-tool-group, .refine-size { gap: 1px; }
+  .toolbar-action { gap: 4px; padding: 0 8px; font-size: 11px; }
+  .toolbar-divider { margin: 0 1px; }
+}
+@container (max-width: 365px) {
+  .print-toolbar, .print-output-toolbar { flex-wrap: wrap; border-radius: 14px; }
+  .inline-refine-controls, .inline-refine { max-width: 100%; }
+  .inline-refine-controls { justify-content: center; flex-wrap: wrap; }
+  .inline-refine-enter-active, .inline-refine-leave-active { transition: none; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .inline-refine-enter-active, .inline-refine-leave-active { transition: none; }
+}
 
-.multicolor-panel { background: #26272c; color: #f2f2f2; font-size: 12px; }
-.multicolor-panel .studio-panel-title { flex: none; }
-.multicolor-heading-icon { width: 16px; height: 16px; flex: none; }
-.multicolor-library-card { padding: 12px; border-radius: 10px; background: #2d2e33; }
-.multicolor-panel .filament-library-card { display: block; min-height: 0; padding: 0; margin: 0; border-radius: 0; background: transparent; }
-.multicolor-library-heading { display: flex; align-items: center; gap: 8px; line-height: 18px; }
-.multicolor-library-heading strong { flex: 1; font-weight: 400; }
-.multicolor-panel .multicolor-library-heading small { margin: 0; font-size: 10px; color: #999; white-space: nowrap; }
-.multicolor-library-heading svg { width: 14px; height: 14px; flex: none; }
-.multicolor-panel .filament-swatches { min-height: 16px; gap: 4px; margin-top: 4px; }
-.multicolor-panel .filament-swatches i { flex: none; width: 16px; height: 16px; background-image: radial-gradient(circle at 32% 24%, #fff9, transparent 55%, #0005 100%); box-shadow: inset 0 0 0 1px #ffffff08; }
-.multicolor-empty-library, .multicolor-more-colors { font-size: 10px; color: #999; }
-.multicolor-owned-toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 24px; min-height: 20px; cursor: pointer; }
-.multicolor-owned-toggle input { appearance: none; flex: none; width: 30px; height: 16px; margin: 0; border-radius: 99px; background: #48494f; cursor: pointer; transition: background .15s; }
-.multicolor-owned-toggle input::before { content: ''; display: block; width: 10px; height: 10px; margin: 3px; border-radius: 50%; background: #f2f2f2; transition: transform .15s; }
-.multicolor-owned-toggle input:checked { background: #503be3; }
-.multicolor-owned-toggle input:checked::before { transform: translateX(14px); }
-.multicolor-owned-toggle input:disabled { opacity: .4; cursor: not-allowed; }
-.multicolor-separation { margin-top: 16px; }
-.multicolor-parameter + .multicolor-parameter { margin-top: 16px; }
-.multicolor-parameter label, .multicolor-detail-label { line-height: 18px; }
-.multicolor-detail-label { display: flex; align-items: center; gap: 6px; }
-.multicolor-help { display: grid; place-items: center; padding: 0; width: 14px; height: 14px; color: #6c6d73; }
-.multicolor-help svg { width: 14px; height: 14px; }
-.multicolor-help:hover { color: #b5b6bd; }
-.multicolor-slider-row { display: flex; align-items: center; gap: 10px; margin-top: 12px; height: 32px; }
-.multicolor-range { appearance: none; flex: 1; width: 0; min-width: 0; height: 4px; border: 0; border-radius: 99px; margin: 0; background: linear-gradient(to right, #d5d5d8 var(--progress), #303136 var(--progress)); cursor: pointer; }
-.multicolor-range::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; border: 2px solid #f2f2f2; border-radius: 50%; background: #101114; }
-.multicolor-range::-moz-range-thumb { width: 10px; height: 10px; border: 2px solid #f2f2f2; border-radius: 50%; background: #101114; }
-.multicolor-value { flex: 0 0 72px; min-width: 0; width: 72px; height: 32px; padding: 0 8px; border: 1px solid #ffffff0a; border-radius: 8px; background: transparent; font-size: 12px; text-align: center; appearance: textfield; font-variant-numeric: tabular-nums; }
-.multicolor-value::-webkit-inner-spin-button, .multicolor-value::-webkit-outer-spin-button { appearance: none; margin: 0; }
-.multicolor-value:focus { border-color: #ffffff40; }
-.multicolor-panel .multicolor-match { height: 40px; margin-top: 16px; border-radius: 99px; font-size: 14px; gap: 8px; }
-.multicolor-match svg { width: 18px; height: 18px; flex: none; }
-.multicolor-match:enabled:hover { background: #ffdc32; }
-.multicolor-filament-list { margin-top: 40px; }
-.multicolor-filament-list h2 { font-size: 12px; font-weight: 400; line-height: 18px; margin-bottom: 12px; }
-.multicolor-panel .plan-row { gap: 8px; padding: 3px 0; margin: 0 0 8px; min-height: 40px; border-radius: 8px; }
-.multicolor-panel .plan-row > i { width: 32px; height: 32px; border-radius: 6px; box-shadow: inset 0 0 0 1px #ffffff08; }
-.multicolor-panel .plan-row.active { border-color: transparent; background: #ffffff06; }
-.multicolor-panel .plan-row.active > i { outline-offset: 1px; }
-.multicolor-panel .plan-row:hover:enabled { background: #ffffff06; }
-.multicolor-panel .plan-filament-name strong { color: #f2f2f2; font-size: 12px; font-weight: 400; line-height: 18px; }
-.multicolor-panel .plan-filament-name small { margin-top: 2px; color: #999; font-size: 10px; line-height: 14px; white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
-.multicolor-owned-check { width: 16px; height: 16px; margin-right: 2px; flex: none; color: #999; }
-.multicolor-panel .prep-editor-footer { border-top: 0; }
+.header-language-toggle{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}.header-language-toggle svg{width:14px;height:14px}
+.print-multicolor{margin-top:20px;color:#f2f2f2;font-size:12px}
+.print-multicolor>h2{margin:0 0 12px;font-size:12px;font-weight:400;line-height:20px}
+.match-card{overflow:hidden;border-radius:12px;background:#ffffff08}
+.match-summary{display:flex;align-items:center;gap:8px;width:100%;min-height:44px;padding:10px 12px;text-align:left;font-size:12px}
+.match-summary>svg{width:16px;height:16px;flex:none}.match-summary>span{flex:1}.match-summary .match-chevron{width:14px;height:14px;transition:transform .18s}.match-summary[aria-expanded=true] .match-chevron{transform:rotate(180deg)}
+.match-summary:hover:enabled{background:#ffffff04}.match-settings{padding:0 12px 12px}
+.multicolor-owned-toggle{display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:20px;margin-top:4px;font-size:11px;cursor:pointer}
+.multicolor-owned-toggle input{appearance:none;flex:none;width:28px;height:16px;margin:0;border-radius:99px;background:#48494f;cursor:pointer;transition:background .15s}
+.multicolor-owned-toggle input::before{content:'';display:block;width:10px;height:10px;margin:3px;border-radius:50%;background:#f2f2f2;transition:transform .15s}
+.multicolor-owned-toggle input:checked{background:#503be3}.multicolor-owned-toggle input:checked::before{transform:translateX(12px)}.multicolor-owned-toggle input:disabled{opacity:.4;cursor:not-allowed}
+.match-library{display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%;height:36px;margin-top:8px;padding:0 8px;border:1px solid #ffffff08;border-radius:7px;font-size:10px;text-align:left}
+.match-library:hover{background:#ffffff05}.match-library .filament-swatches{min-width:0;gap:3px;color:#999}.match-library .filament-swatches i{flex:none;width:14px;height:14px;background-image:radial-gradient(circle at 32% 24%,#fff9,transparent 55%,#0005 100%)}
+.saved-filaments{display:flex;align-items:center;gap:6px;flex:none;color:#999;white-space:nowrap}.saved-filaments>span{font-size:17px}
+.match-count-row{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:16px;font-size:11px}.match-count{display:flex;align-items:center;height:28px;border:1px solid #ffffff0a;border-radius:6px;overflow:hidden}
+.match-count button{width:24px;height:100%;color:#aaa;font-size:16px}.match-count button:hover:enabled{background:#ffffff08}.match-count input{width:28px;min-width:0;padding:0;border:0;background:none;text-align:center;font-size:11px;appearance:textfield;font-variant-numeric:tabular-nums}
+.match-count input::-webkit-inner-spin-button,.match-count input::-webkit-outer-spin-button{appearance:none;margin:0}
+.multicolor-parameter{margin-top:14px}.multicolor-detail-label{display:flex;align-items:center;gap:6px;font-size:11px;line-height:18px}
+.multicolor-help{display:grid;place-items:center;padding:0;width:13px;height:13px;color:#82838a}.multicolor-help svg{width:13px;height:13px}.multicolor-help:hover{color:#b5b6bd}
+.multicolor-slider-row{display:flex;align-items:center;gap:10px;margin-top:6px;height:28px}
+.multicolor-range{appearance:none;flex:1;width:0;min-width:0;height:4px;border:0;border-radius:99px;margin:0;background:linear-gradient(to right,#d5d5d8 var(--progress),#424348 var(--progress));cursor:pointer}
+.multicolor-range::-webkit-slider-thumb{appearance:none;width:12px;height:12px;border:2px solid #f2f2f2;border-radius:50%;background:#101114}.multicolor-range::-moz-range-thumb{width:8px;height:8px;border:2px solid #f2f2f2;border-radius:50%;background:#101114}
+.multicolor-value{flex:0 0 42px;min-width:0;width:42px;height:28px;padding:0 6px;border:1px solid #ffffff0a;border-radius:6px;background:transparent;font-size:11px;text-align:center;appearance:textfield;font-variant-numeric:tabular-nums}.multicolor-value::-webkit-inner-spin-button,.multicolor-value::-webkit-outer-spin-button{appearance:none;margin:0}.multicolor-value:focus{border-color:#ffffff40}
+.print-multicolor .multicolor-match{display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:36px;min-height:36px;margin-top:14px;border-radius:99px;background:#f2f2f2;color:#111;font-size:12px;font-weight:600;white-space:nowrap}.multicolor-match svg{width:16px;height:16px;flex:none}.multicolor-match:enabled:hover{background:#fff}
+.print-multicolor .multicolor-filament-list{display:grid;gap:4px;margin-top:12px;padding:8px;border-radius:12px;background:#ffffff08}
+.print-multicolor .plan-row{gap:8px;padding:4px;margin:0;min-height:44px;border-radius:7px}.print-multicolor .plan-row>i{width:28px;height:28px;border-radius:6px;box-shadow:inset 0 0 0 1px #ffffff08}.print-multicolor .plan-row.active{border-color:transparent;background:#ffffff08}.print-multicolor .plan-row.active>i{outline-offset:1px}.print-multicolor .plan-row:hover:enabled{background:#ffffff06}
+.print-multicolor .plan-filament-name strong{color:#f2f2f2;font-size:11px;font-weight:400;line-height:16px}.print-multicolor .plan-filament-name small{margin-top:2px;color:#999;font-size:10px;line-height:14px;white-space:nowrap;text-overflow:ellipsis;overflow:hidden}.multicolor-owned-check{width:14px;height:14px;flex:none;color:#999}
+.prep-color-draft{margin-top:12px;padding:12px 0 0;border-top:1px solid #ffffff14}.prep-color-draft p{margin-bottom:8px;font-size:10px;color:#999;line-height:1.5}.prep-color-draft>button:not(.print-primary){padding:4px 0 8px;font-size:11px}.prep-color-draft .print-primary{font-size:12px}
+.match-summary:focus-visible,.match-library:focus-visible,.match-count button:focus-visible,.multicolor-owned-toggle input:focus-visible,.multicolor-match:focus-visible{outline:2px solid #ffdc00;outline-offset:-2px}
+@media(prefers-reduced-motion:reduce){.match-summary .match-chevron,.multicolor-owned-toggle input,.multicolor-owned-toggle input::before{transition:none}}
 </style>

@@ -40,7 +40,7 @@ onMounted(() => {
     const controls = markRaw(new OrbitControls(camera, renderer.domElement)); controls.enableDamping = true;
     let refinementInput: ReturnType<typeof bindRefinementInput> | undefined;
     const orientationGizmo = markRaw(new ViewportGizmo(camera, renderer));
-    orientationGizmo.set({ container: host.value!, placement: 'top-right', size: 72, offset: { top: 2, right: 2 } });
+    orientationGizmo.set({ container: host.value!, placement: 'top-right', size: 88, offset: { top: 112, right: 62 } });
     orientationGizmo.addEventListener('start', () => { refinementInput?.reset(); controls.enabled = false; });
     orientationGizmo.addEventListener('end', () => { controls.enabled = true; });
     const composer = markRaw(new EffectComposer(renderer));

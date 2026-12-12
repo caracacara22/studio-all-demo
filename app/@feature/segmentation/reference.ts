@@ -191,6 +191,7 @@ export function connectedPixels(mask: SegmentMask, seed: number, allSimilar = fa
   return pixels;
 }
 export function splitProblem(plan: SegmentPlan | null | undefined, referenceId?: string) {
+  if (plan?.method === 'surface-curve-v1' && !plan.mappingDirty) return '';
   if (!plan?.mask || !plan.method) return '请先生成参考图分区方案。';
   if (plan.mask.referenceId !== referenceId) return '参考图已变化，请重新生成方案。';
   if (plan.mappingDirty) return '2D 边界已修改，需算法将新方案映射到 3D。当前可保存或下载方案，不能导出旧的 3D 结果。';
