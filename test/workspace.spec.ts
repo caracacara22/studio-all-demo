@@ -60,7 +60,7 @@ const mockSampleFetch = () => {
   return fetch;
 };
 
-it('defaults to the role model for printing and restores separate chicken and role edits across module switches', async () => {
+it('uses the same farmer model in separate Print and Segment sample projects', async () => {
   const fetch = mockSampleFetch(), store = workspaceWithMaterials();
   await store.initialize();
   expect(fetch).toHaveBeenLastCalledWith('/samples/role-model.glb');
@@ -70,15 +70,16 @@ it('defaults to the role model for printing and restores separate chicken and ro
   await store.navigateModule('print');
   expect(store.project!.id).toBe(roleId); expect(store.preparation.activeModule).toBe('print');
   await store.navigateModule('segment');
-  expect(fetch).toHaveBeenLastCalledWith('/samples/cartoon-chicken-textured.glb');
-  expect(store.project!.sourceSample).toBe('chicken'); expect(store.preparation.activeModule).toBe('segment');
-  const chickenId = store.project!.id;
+  expect(fetch).toHaveBeenLastCalledWith('/samples/role-model.glb');
+  expect(store.project!.sourceSample).toBe('segment-role'); expect(store.preparation.activeModule).toBe('segment');
+  const segmentId = store.project!.id;
+  expect(segmentId).not.toBe(roleId);
   store.setHeight(60);
   await store.navigateModule('multi-color');
   expect(store.project!.id).toBe(roleId); expect(store.settings.height).toBe(120);
   expect(store.regions[0]!.material.id).toBe(initialMaterials[0]!.id);
   await store.navigateModule('segment');
-  expect(store.project!.id).toBe(chickenId); expect(store.settings.height).toBe(60);
+  expect(store.project!.id).toBe(segmentId); expect(store.settings.height).toBe(60);
   expect(fetch).toHaveBeenCalledTimes(2);
   await store.navigateModule('print');
   expect(store.project!.id).toBe(roleId); expect(store.settings.height).toBe(120);
@@ -90,8 +91,9 @@ it('loads each module sample without leaving that module and retains the white t
   expect(fetch).toHaveBeenLastCalledWith('/samples/role-model.glb');
   expect(store.preparation.activeModule).toBe('print');
   await store.navigateModule('segment'); await store.demo();
-  expect(fetch).toHaveBeenLastCalledWith('/samples/cartoon-chicken-textured.glb');
+  expect(fetch).toHaveBeenLastCalledWith('/samples/role-model.glb');
   expect(store.preparation.activeModule).toBe('segment');
+  expect(store.project!.sourceSample).toBe('segment-role');
   await store.demo('white');
   expect(fetch).toHaveBeenLastCalledWith('/samples/stylized-turkey-white.glb');
   expect(store.project!.sourceSample).toBe('turkey'); expect(store.preparation.activeModule).toBe('segment');
@@ -109,7 +111,36 @@ it('preserves the previous chicken print project when migrating the default to t
   await store.initialize();
   expect(store.project!.id).toBe(roleId); expect(fetch).toHaveBeenCalledTimes(1);
   await store.navigateModule('segment');
+  expect(store.project!.sourceSample).toBe('segment-role');
+  await store.openProject(chickenId);
   expect(store.project!.id).toBe(chickenId); expect(store.settings.height).toBe(110);
+});
+
+it('replaces the old default Segment sample on reload and keeps the old project saved', async () => {
+  const fetch = mockSampleFetch(), store = workspaceWithMaterials();
+  await store.loadFiles(files(), undefined, 'chicken');
+  await store.navigatePreparation('segment');
+  const chickenId = store.project!.id;
+  mocks.records.set('sample-project:segment', chickenId);
+  await store.initialize();
+  expect(fetch).toHaveBeenCalledExactlyOnceWith('/samples/role-model.glb');
+  expect(store.project!.sourceSample).toBe('segment-role');
+  expect(store.preparation.activeModule).toBe('segment');
+  expect(mocks.records.get(`project:${chickenId}`)).toMatchObject({ sourceSample: 'chicken' });
+});
+
+it('returns from a farmer result in Print to its original Segment sample', async () => {
+  mockSampleFetch();
+  const store = workspaceWithMaterials();
+  await store.demo('farmer');
+  await store.navigatePreparation('segment');
+  const sourceId = store.project!.id, resultId = crypto.randomUUID();
+  await store.loadSegmentResult(files()[0]!, sourceId, 80, 0, resultId);
+  await store.navigatePreparation('print');
+  expect(store.project!.id).toBe(resultId);
+  await store.navigateModule('segment');
+  expect(store.project!.id).toBe(sourceId);
+  expect(store.preparation.activeModule).toBe('segment');
 });
 
 it('keeps a saved Segment chicken project on reload and loads the role only when opening Print', async () => {

@@ -7,9 +7,13 @@ const props = defineProps<{ seg: SegmentationController }>();
 const paletteOpen = ref(false), explosionOpen = ref(false);
 const painting = computed(() => props.seg.meshTool !== 'select');
 const editable = computed(() => props.seg.resultEditing && !props.seg.locked && !props.seg.sourceView);
-const outputTitle = computed(() => props.seg.curve.active ? t('Finish curve editing first', '请先完成曲线编辑') : props.seg.confirmed ? undefined : '请先点击 Save 保存并确认当前结果');
+const outputTitle = computed(() => {
+  if (props.seg.curve.active) return t('Finish curve editing first', '请先完成曲线编辑');
+  if (props.seg.confirmed) return undefined;
+  return props.seg.jointActive ? t('Click Add Joint to confirm first', '请先点击添加连接件确认') : '请先点击 Save 保存并确认当前结果';
+});
 const outputDisabled = computed(() => props.seg.locked || props.seg.curve.active || !props.seg.confirmed);
-watch(() => [props.seg.meshTool, props.seg.plan, props.seg.sourceView, props.seg.curve.active], () => { paletteOpen.value = false; explosionOpen.value = false; });
+watch(() => [props.seg.meshTool, props.seg.plan, props.seg.sourceView, props.seg.curve.active, props.seg.jointActive], () => { paletteOpen.value = false; explosionOpen.value = false; });
 function toggleBrush() { explosionOpen.value = false; props.seg.setMeshTool(painting.value ? 'select' : 'brush'); }
 const icons = {
   undo: 'M9 5 4 10l5 5M4 10h9a6 6 0 0 1 6 6v3',
@@ -44,7 +48,7 @@ const icons = {
         <button type="button" class="icon-button curve-exit" :disabled="seg.locked" :aria-label="t('Exit curve drawing', '退出曲线绘制')" :title="t('Exit curve drawing', '退出曲线绘制')" @click="seg.endCurve"><svg viewBox="0 0 24 24"><path d="m7 7 10 10M17 7 7 17" /></svg></button>
       </div>
     </div>
-    <div v-else class="refine-row" @keydown.esc="paletteOpen = false; explosionOpen = false">
+    <div v-else-if="seg.displayPlan && !seg.jointActive" class="refine-row" @keydown.esc="paletteOpen = false; explosionOpen = false">
       <div v-if="explosionOpen" class="explosion-popover tool-surface">
         <label>{{ tr('爆炸查看') }}<input :value="seg.explosion" type="range" min="0" max="1" step="0.01" :disabled="!editable" @input="seg.setUi('explosion', Number(($event.target as HTMLInputElement).value))"></label>
         <button type="button" :disabled="!editable" @click="seg.setUi('explosion', 0)">{{ tr('复位') }}</button>
@@ -90,16 +94,16 @@ const icons = {
 </template>
 
 <style scoped>
-.segment-result-tools{position:absolute;top:var(--composer-tabs-height);left:calc(var(--composer-dot) + 8px);right:0;display:flex;flex-direction:column;align-items:flex-start;gap:10px;min-width:0;pointer-events:none;animation:tools-in .2s ease}
+.segment-result-tools{display:flex;flex-direction:column;align-items:center;max-width:100%;gap:10px;min-width:0;pointer-events:none;animation:tools-in .2s ease}
 .tool-surface{border:1px solid #ffffff12;background:#27282bf5;border-radius:24px;box-shadow:0 6px 24px #0003;color:#dbdce5;pointer-events:auto;backdrop-filter:blur(16px)}
-.refine-row{position:relative;max-width:100%;min-width:0}.segment-edit-tools,.segment-output-tools,.curve-edit-tools{display:flex;align-items:center;gap:3px;padding:5px;max-width:100%;box-sizing:border-box;min-height:var(--composer-dot);width:max-content}.edit-scroll{display:flex;align-items:center;gap:3px;overflow-x:auto;min-width:0;scrollbar-width:none}.edit-scroll::-webkit-scrollbar{display:none}.segment-output-tools{margin-left:calc(-1 * (var(--composer-dot) + 8px));max-width:calc(100% + var(--composer-dot) + 8px);overflow-x:auto;scrollbar-width:thin}
+.refine-row{position:relative;max-width:100%;min-width:0}.segment-edit-tools,.segment-output-tools,.curve-edit-tools{display:flex;align-items:center;gap:3px;padding:5px;max-width:100%;box-sizing:border-box;min-height:var(--composer-dot);width:max-content}.edit-scroll{display:flex;align-items:center;gap:3px;overflow-x:auto;min-width:0;scrollbar-width:none}.edit-scroll::-webkit-scrollbar{display:none}.segment-output-tools{overflow-x:auto;scrollbar-width:thin}
 .segment-result-tools button{display:inline-flex;align-items:center;justify-content:center;flex:none;gap:6px;border:0;border-radius:18px;background:transparent;color:#dedee7;font-family:inherit;font-size:12px;font-weight:500;line-height:1.2;white-space:nowrap;padding:7px 10px;height:30px;cursor:pointer}
 .segment-result-tools button:not(:disabled):hover{background:#ffffff10}.segment-result-tools button:disabled{opacity:.35;cursor:not-allowed}.segment-result-tools button.active{background:#9b7bff22;color:#c6afff}.segment-result-tools .icon-button{width:30px;padding:7px}.segment-result-tools .add-part{font-size:23px;font-weight:300}.segment-result-tools .save-action{background:#7950f2;color:#fff;padding:7px 14px}.segment-result-tools .save-action:not(:disabled):hover{background:#8b65fa}.segment-result-tools .export-action{background:#e8e8ec;color:#22232a;padding:7px 13px}.segment-result-tools .export-action:not(:disabled):hover{background:#fff}
 svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;flex:none}.divider{width:1px;height:18px;background:#ffffff1a;flex:none;margin:0 2px}
 .inline-refine{display:grid;grid-template-columns:1fr;flex:none;min-width:0}.brush-controls{display:flex;align-items:center;gap:3px;min-width:0;overflow:hidden}.inline-refine-enter-active,.inline-refine-leave-active{overflow:hidden;transition:grid-template-columns .2s ease,opacity .16s ease}.inline-refine-enter-from,.inline-refine-leave-to{grid-template-columns:0fr;opacity:0}
 .segment-result-tools .swatch-button{padding:4px 5px;gap:5px}.swatch-button span,.part-palette span{width:20px;height:20px;border-radius:5px;box-shadow:inset 0 0 0 1px #ffffff30}.swatch-button small{color:#9b9ca9}.part-palette{position:absolute;bottom:calc(100% + 10px);left:0;display:grid;grid-template-columns:repeat(4,30px);gap:5px;padding:9px;border-radius:14px;max-height:200px;overflow:auto;z-index:2}.part-palette button{padding:5px;border-radius:8px}.part-palette button.chosen{outline:1px solid #c2aaff;background:#9b7bff25}
 .segment-result-tools input[type=range]{width:80px;flex:none;margin:0 4px;accent-color:#a18aff}.size-number{width:34px;height:26px;flex:none;padding:4px 3px;border:1px solid #ffffff14;border-radius:6px;background:#17181c;color:#e4e3ec;text-align:center;font:inherit;font-size:11px;appearance:textfield}.size-number::-webkit-inner-spin-button,.size-number::-webkit-outer-spin-button{appearance:none}.explosion-popover{position:absolute;bottom:calc(100% + 10px);left:0;display:flex;align-items:center;gap:7px;padding:8px 10px;border-radius:14px;max-width:100%;z-index:2}.explosion-popover label{display:flex;align-items:center;gap:7px;font-size:11px}.explosion-popover button{font-size:11px;padding:5px}.segment-result-tools :focus-visible{outline:2px solid #c0a4ff;outline-offset:-2px}
-.segment-result-tools.curve-active{left:0}.curve-active .segment-output-tools{margin-left:0;max-width:100%}.curve-tools-wrap{position:relative;max-width:100%;min-width:0}.curve-state{display:flex;align-items:center;gap:6px;flex:none;padding:0 6px;font-size:11px;white-space:nowrap;color:#c5b7f4}.curve-state.closed{color:#a7d6bb}.curve-tool-error{position:absolute;bottom:calc(100% + 10px);left:0;max-width:100%;padding:10px 12px;border:1px solid #e8ab6650;border-radius:10px;background:#282326f5;color:#e8c29a;font-size:11px;line-height:1.6;pointer-events:auto}
+.curve-tools-wrap{position:relative;max-width:100%;min-width:0}.curve-state{display:flex;align-items:center;gap:6px;flex:none;padding:0 6px;font-size:11px;white-space:nowrap;color:#c5b7f4}.curve-state.closed{color:#a7d6bb}.curve-tool-error{position:absolute;bottom:calc(100% + 10px);left:0;max-width:100%;padding:10px 12px;border:1px solid #e8ab6650;border-radius:10px;background:#282326f5;color:#e8c29a;font-size:11px;line-height:1.6;pointer-events:auto}
 @keyframes tools-in{from{opacity:0}to{opacity:1}}
 @container(max-width:600px){.segment-result-tools button{font-size:11px;padding:7px}.segment-result-tools .save-action{padding:7px 11px}.segment-edit-tools{gap:1px}.segment-result-tools input[type=range]{width:60px}}
 @media(prefers-reduced-motion:reduce){.inline-refine-enter-active,.inline-refine-leave-active{transition:none}.segment-result-tools{animation:none}}

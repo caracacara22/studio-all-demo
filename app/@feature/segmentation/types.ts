@@ -3,13 +3,25 @@ export interface SegmentOptions { prompt: string; detail: 'coarse' | 'standard' 
 export interface SegmentGroup { id: number; name: string; color: string; sourceColor?: string }
 export interface SegmentReference { id: string; name: string; url: string; width: number; height: number; sample: 'chicken' | 'turkey' }
 export interface SegmentMask { referenceId: string; width: number; height: number; labels: number[] }
+export interface SegmentConnector {
+  id: number;
+  /** Ordered adjacent face indices. The first face owns the pin. */
+  pin: number;
+  socket: number;
+  shape: 'round' | 'square' | 'hex' | 'round-tapered' | 'square-tapered';
+  size: number;
+  depth: number;
+  clearance: number;
+}
 export interface SegmentPlan {
   key: string; optionsKey: string; groups: SegmentGroup[]; labels: number[]; edited: boolean;
   mask?: SegmentMask;
   mappingDirty?: boolean;
   /** Direct 3D painting changed face ownership; the reference mask is now historical. */
   maskOutdated?: boolean;
-  method?: 'reference-demo-v1' | 'surface-curve-v1';
+  method?: 'reference-demo-v1' | 'surface-curve-v1' | 'surface-demo-v1';
+  autoDetail?: SegmentOptions['detail'];
+  connectors?: SegmentConnector[];
 }
 export interface SegmentResult { plan: SegmentPlan; createdAt: string; confirmed?: boolean; projectId?: string }
 export interface SegmentDraft { options: SegmentOptions; plan: SegmentPlan | null; result: SegmentResult | null; previousPlan?: SegmentPlan; preview2d?: boolean }

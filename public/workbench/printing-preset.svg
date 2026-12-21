@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="494" height="160" viewBox="0 0 494 160" fill="none">
+  <defs>
+    <radialGradient id="sky">
+      <stop stop-color="#234d5a"/><stop offset="1" stop-color="#101923"/>
+    </radialGradient>
+    <linearGradient id="body">
+      <stop stop-color="#246b83"/><stop offset=".25" stop-color="#66e8db"/>
+      <stop offset=".53" stop-color="#40bfc9"/><stop offset="1" stop-color="#15517a"/>
+    </linearGradient>
+    <linearGradient id="metal" x2=".9" y2=".6">
+      <stop stop-color="#b9dfee"/><stop offset=".4" stop-color="#5e88a1"/><stop offset="1" stop-color="#243651"/>
+    </linearGradient>
+    <linearGradient id="brass">
+      <stop stop-color="#f7ad55"/><stop offset=".35" stop-color="#ffe5a4"/><stop offset="1" stop-color="#955135"/>
+    </linearGradient>
+    <pattern id="dots" width="12" height="12" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r=".7" fill="#9dd9ec" opacity=".2"/>
+    </pattern>
+    <path id="vase" d="M224 54c0 17-20 20-20 38q0 13 15 21c14 7 42 7 56 0q15-8 15-21c0-18-20-21-20-38z"/>
+    <clipPath id="shell"><use href="#vase"/></clipPath>
+    <pattern id="layers" width="100" height="5" patternUnits="userSpaceOnUse" x="197">
+      <path d="M0 -4Q50 13 100 -4" stroke="#022842" stroke-opacity=".5" stroke-width="1.4"/>
+    </pattern>
+  </defs>
+  <path fill="url(#sky)" d="M0 0h494v160H0z"/>
+  <path d="M0 0h494v160H0z" fill="url(#dots)"/>
+  <g stroke="#90ddeb" opacity=".24" stroke-width=".85">
+    <path d="m0 131 247-78 247 78M0 151l247-78 247 78M34 160l213-67 213 67M95 160l152-47 152 47"/>
+    <path d="m10 128 100 32m-50-48 151 48M110 96l202 64M160 80l253 80M484 128l-100 32m50-48-151 48M384 96l-202 64M334 80 81 160"/>
+  </g>
+  <path d="m135 106 112-37 112 37v10l-112 38-112-38z" fill="#152939" stroke="#346784"/>
+  <path d="m135 106 112-37 112 37-112 38z" fill="#275164" stroke="#79b7cc"/>
+  <path d="m154 106 93-30 93 30-93 31z" stroke="#7bf2eb" stroke-dasharray="3 4"/>
+  <ellipse cx="248" cy="107" rx="58" ry="15" fill="#051f31" opacity=".66"/>
+  <use href="#vase" fill="url(#body)"/>
+  <path clip-path="url(#shell)" fill="url(#layers)" d="M197 54h100v65H197z"/>
+  <ellipse cx="247" cy="54" rx="23" ry="6" fill="#84f8ea"/>
+  <ellipse cx="247" cy="54" rx="17" ry="3.8" fill="#1e5366"/>
+  <rect x="84" y="14" width="326" height="6" rx="3" fill="url(#metal)"/>
+  <rect x="84" y="23" width="326" height="4" rx="2" fill="#4c798f"/>
+  <path d="M264 0v12" stroke="#71e3df" stroke-width="4"/>
+  <rect x="239" y="6" width="50" height="25" rx="5" fill="url(#metal)"/>
+  <rect x="245" y="11" width="38" height="14" rx="3" fill="#25374f"/>
+  <path d="M251 15h16m-16 5h16" stroke="#789ab0" stroke-linecap="round" stroke-width="2"/>
+  <circle cx="276" cy="18" r="2.4" fill="#72f7ed"/>
+  <path d="M251 31h26v8l-10 11h-6l-10-11z" fill="url(#brass)"/>
+  <path d="M251 39h26" stroke="#7d4732"/>
+  <path d="M264 50v4" stroke="#8ef9df" stroke-width="2"/>
+  <path d="M147 54v12m-6-6h12M353 46v8m-4-4h8M329 69v5m-2.5-2.5h5" stroke="#b6eef4" opacity=".8"/>
+</svg>

@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { effectScope, nextTick, reactive } from 'vue';
-import { BoxGeometry } from 'three';
+import { BoxGeometry, Vector3 } from 'three';
 import type { PrintMeshInput } from '../app/@engine/multicolor';
 import { useSegmentation } from '../app/@feature/segmentation/use-segmentation';
+import { loadFarmerSplit } from '../app/@feature/segmentation/farmer-demo';
 import { downloadFile } from '../app/@base/storage';
 import { faceColors, geometryKey, suggestReferenceGeometry } from '../app/@feature/segmentation/geometry';
 import { chickenReference, connectedPixels, legacyChickenReference, suggestedPrompt } from '../app/@feature/segmentation/reference';
 import { freshDraft, optionsKey, type SegmentDocument, type SegmentPlan } from '../app/@feature/segmentation/types';
 
 vi.mock('~/@base/storage', () => ({ downloadFile: vi.fn() }));
+vi.mock('../app/@feature/segmentation/farmer-demo', () => ({ loadFarmerSplit: vi.fn() }));
 vi.mock('../app/@feature/segmentation/geometry', async importOriginal => {
   const actual = await importOriginal<typeof import('../app/@feature/segmentation/geometry')>();
   return { ...actual, faceColors: vi.fn(actual.faceColors), suggestReferenceGeometry: vi.fn(actual.suggestReferenceGeometry) };
@@ -46,6 +48,124 @@ function mount(studio: ReturnType<typeof fixture>['studio']) {
 }
 beforeEach(() => { vi.clearAllMocks(); vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) => { callback(0); return 0; }); });
 afterEach(() => { scopes.splice(0).forEach(scope => scope.stop()); vi.unstubAllGlobals(); });
+
+it('shows the preset farmer parts in either mode and resets the demo edits on reentry', async () => {
+  const { studio, document } = fixture();
+  studio.project.sourceSample = 'segment-role';
+  const mesh = { ...studio.content.mesh, positions: studio.content.mesh.positions.map(value => value * 0.8) };
+  mesh.faceDomain = Uint32Array.from({ length: 12 }, (_, face) => face < 2 ? 0 : 1);
+  const labels = Array.from(mesh.faceDomain);
+  vi.mocked(loadFarmerSplit).mockResolvedValue({
+    mesh, key: geometryKey(mesh), labels, groups: document.drafts.parts.plan!.groups,
+    connectorSites: [{ key: '0/1', points: [{
+      pin: 0, socket: 4, center: new Vector3(), direction: new Vector3(0, 1, 0),
+      fit: { size: 0.04, depth: 0.03, safeDepth: 0.05 },
+    }] }],
+    vertexCount: 24,
+  });
+  const seg = mount(studio);
+  expect(seg.sourceView).toBe(true);
+  expect(seg.displayPlan).toBeNull();
+  expect(seg.colorAvailable).toBe(true);
+  expect(seg.canOpenJoint).toBe(false);
+  expect(seg.beginConnector()).toBe(false);
+  expect(seg.jointActive).toBe(false);
+
+  await seg.split({ mode: 'colors', prompt: 'Use the sample parts' });
+  expect(seg.error).toBe('');
+  expect(seg.displayMesh).toBe(mesh);
+  expect(seg.displayPlan?.labels).toEqual(labels);
+  expect(seg.resultEditing).toBe(true);
+  expect(seg.canOpenJoint).toBe(true);
+  expect(seg.jointActive).toBe(false);
+  expect(faceColors).not.toHaveBeenCalled();
+  const connector = seg.connector;
+  const originalLabels = seg.displayPlan!.labels, originalGroups = seg.displayPlan!.groups;
+  expect(connector.active).toBe(false);
+  expect(connector.draft).toBeNull();
+  expect(connector.anchors).toHaveLength(0);
+  expect(seg.beginConnector()).toBe(true);
+  expect(seg.jointActive).toBe(true);
+  expect(connector.active).toBe(true);
+  expect(connector.items).toHaveLength(1);
+  const id = connector.items[0]!.id;
+  expect(connector.draft).toMatchObject({ id, shape: 'round-tapered' });
+  expect(connector.anchors[0]?.item?.id).toBe(id);
+
+  connector.deselect();
+  expect(connector.active).toBe(true);
+  expect(connector.draft).toBeNull();
+  expect(connector.anchors[0]?.item?.id).toBe(id);
+  // Select all can restore the only remaining pin after a click on empty space.
+  connector.toggleSelectAll();
+  expect(connector.draft?.id).toBe(id);
+  connector.update({ shape: 'square-tapered' });
+  expect(connector.save()).toBe(true);
+  expect(seg.displayPlan!.labels).toBe(originalLabels);
+  expect(seg.displayPlan!.groups).toBe(originalGroups);
+  expect(seg.message).toBe('');
+  seg.closeJoint();
+  expect(seg.jointActive).toBe(false);
+  expect(connector.active).toBe(false);
+  expect(connector.draft).toBeNull();
+  expect(connector.anchors).toHaveLength(0);
+  expect(seg.canOpenJoint).toBe(true);
+  expect(seg.beginConnector()).toBe(true);
+  expect(connector.draft).toMatchObject({ id, shape: 'square-tapered' });
+  expect(connector.anchors[0]?.item).toEqual(connector.draft);
+  seg.undo();
+  expect(seg.jointActive).toBe(true);
+  expect(connector.draft?.shape).toBe('round-tapered');
+  seg.redo();
+  expect(connector.draft?.shape).toBe('square-tapered');
+  await seg.confirmResult();
+  expect(seg.confirmed).toBe(true);
+  expect(seg.jointActive).toBe(true);
+  expect(connector.draft).toMatchObject({ id, shape: 'square-tapered' });
+  expect(studio.savePreparation).not.toHaveBeenCalled();
+
+  // The confirmation belongs to the current result, not the current selection.
+  connector.deselect();
+  expect(seg.confirmed).toBe(true);
+  expect(connector.select(id)).toBe(true);
+  connector.swap();
+  expect(connector.save()).toBe(true);
+  expect(seg.confirmed).toBe(false);
+  expect(seg.jointActive).toBe(true);
+  await seg.confirmResult();
+  expect(seg.confirmed).toBe(true);
+  expect(seg.jointActive).toBe(true);
+  expect(connector.flipped).toBe(true);
+
+  seg.resetFarmerDemo();
+  expect(seg.jointActive).toBe(false);
+  expect(seg.canOpenJoint).toBe(false);
+  expect(seg.sourceView).toBe(true);
+  expect(seg.displayMesh).toBe(studio.content.mesh);
+  expect(seg.displayPlan).toBeNull();
+  expect(seg.connector.items).toHaveLength(0);
+  expect(seg.resultEditing).toBe(false);
+  expect(seg.confirmed).toBe(false);
+  expect(seg.canUndo).toBe(false);
+  expect(seg.stage).toBe('input');
+  expect(seg.splitMethod).toBe('custom');
+  await seg.split({ mode: 'parts', prompt: '', autoDetail: 'fine' });
+  expect(seg.displayPlan?.labels).toEqual(labels);
+  expect(seg.displayPlan?.autoDetail).toBe('fine');
+  expect(connector.active).toBe(false);
+  expect(connector.draft).toBeNull();
+  expect(seg.beginConnector()).toBe(true);
+  expect(connector.draft?.shape).toBe('round-tapered');
+  await seg.split({ mode: 'parts', prompt: '', autoDetail: 'standard' });
+  expect(seg.displayPlan?.autoDetail).toBe('standard');
+  expect(seg.jointActive).toBe(false);
+  expect(seg.canOpenJoint).toBe(true);
+  expect(connector.active).toBe(false);
+  expect(connector.draft).toBeNull();
+  expect(connector.anchors).toHaveLength(0);
+  expect(connector.items).toHaveLength(0);
+  expect(studio.segmentation).toEqual(document);
+});
 
 describe('segment viewport stays independent from settings', () => {
   it.each([true, false])('retains sourceView=%s and the last mesh through prompt, preview and mode changes', async source => {

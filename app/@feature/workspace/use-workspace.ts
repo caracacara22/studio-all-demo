@@ -15,12 +15,18 @@ import { filamentBrand, filamentType } from '../materials/filaments';
 import { createFillPreview } from './fill-preview';
 import { colorResult, inspectMesh, monochromeSTL, newPreparation, restorePreparation, slicers, type Slicer, type PrepTask, type PreparationState } from './print-preparation';
 
+const roleSample = { url: '/samples/role-model.glb', name: '角色模型（去光）.glb' } as const;
 const demoSamples = {
-  role: { url: '/samples/role-model.glb', name: '角色模型（去光）.glb', source: 'role' },
+  role: { ...roleSample, source: 'role' },
+  farmer: { ...roleSample, source: 'segment-role' },
   textured: { url: '/samples/cartoon-chicken-textured.glb', name: 'Cartoon chicken.glb', source: 'chicken' },
   white: { url: '/samples/stylized-turkey-white.glb', name: 'Stylized turkey · white.glb', source: 'turkey' },
 } as const;
-const sampleWorkspace = (source: PrintProject['sourceSample']) => source === 'role' ? 'print' : source === 'chicken' || source === 'turkey' ? 'segment' : null;
+function sampleWorkspace(source: PrintProject['sourceSample']) {
+  if (source === 'role') return 'print';
+  if (source === 'segment-role' || source === 'chicken' || source === 'turkey') return 'segment';
+  return null;
+}
 
 const matchingCandidates = supplierMaterials.flatMap(material => {
   const hex = material.supplier?.catalogHex;
@@ -333,7 +339,7 @@ export const useWorkspace = defineStore('workspace', () => {
   async function demo(variant?: keyof typeof demoSamples) {
     if (busy.value) return;
     const target = preparation.value.activeModule;
-    await loadSample(variant ?? (target === 'segment' ? 'textured' : 'role'));
+    await loadSample(variant ?? (target === 'segment' ? 'farmer' : 'role'));
     if (!failure.value && target !== 'multi-color') await navigatePreparation(target);
   }
   async function validationSample() {
@@ -523,7 +529,7 @@ export const useWorkspace = defineStore('workspace', () => {
       const list = [{ id: data.id, name: data.name, updatedAt: data.updatedAt }, ...projects.value.filter(item => item.id !== data.id)];
       const entries: Array<[string, unknown]> = [['projects', JSON.parse(JSON.stringify(list))], ['active-project', data.id], [`project:${data.id}`, data]];
       const workspace = sampleWorkspace(data.sourceSample);
-      if (workspace) entries.push([`sample-project:${workspace}`, data.id]);
+      if (workspace === 'print' || data.sourceSample === 'segment-role') entries.push([`sample-project:${workspace}`, data.id]);
       await writeRecords(entries);
       projects.value = list; project.value = data; saved.value = true;
       prepDirty.value = false; prepSaveError.value = '';
@@ -544,18 +550,21 @@ export const useWorkspace = defineStore('workspace', () => {
     if (busy.value || !content.value) return;
     const current = sampleWorkspace(project.value?.sourceSample);
     const destination = target === 'segment' ? 'segment' : 'print';
-    // Default samples keep separate saved projects; imported models and explicit
-    // Segment result handoffs continue through the existing preparation flow.
-    if (current && current !== destination) {
-      if (!await savePreparation()) return;
-      try {
+    const variant = destination === 'segment' ? 'farmer' : 'role';
+    const expectedSample = demoSamples[variant].source;
+    try {
+      const sourceId = destination === 'segment' ? project.value?.segmentSourceId : undefined;
+      const source = sourceId ? await readRecord<PrintProject>(`project:${sourceId}`) : undefined;
+      const returningToFarmer = source?.sourceSample === 'segment-role';
+      if ((current && project.value?.sourceSample !== expectedSample) || returningToFarmer) {
+        if (!await savePreparation()) return;
         const id = await readRecord<string>(`sample-project:${destination}`);
-        const stored = id ? await readRecord<PrintProject>(`project:${id}`) : undefined;
-        if (stored && sampleWorkspace(stored.sourceSample) === destination) await openProject(stored.id);
-        else await loadSample(destination === 'segment' ? 'textured' : 'role');
-      } catch (error) { report(error); return; }
-      if (failure.value) return;
-    }
+        const stored = returningToFarmer ? source : id ? await readRecord<PrintProject>(`project:${id}`) : undefined;
+        if (stored?.sourceSample === expectedSample) await openProject(stored.id);
+        else await loadSample(variant);
+        if (failure.value) return;
+      }
+    } catch (error) { report(error); return; }
     await navigatePreparation(target);
   }
   async function navigatePreparation(target: 'print' | 'multi-color' | 'segment', fromPrint = false) {
@@ -728,6 +737,10 @@ export const useWorkspace = defineStore('workspace', () => {
         else await savePreparation();
       }
       if (!failure.value) await writeRecord('role-default-v1', true);
+    }
+    if (preparation.value.activeModule === 'segment' && project.value?.sourceSample === 'chicken') {
+      const previousDefault = await readRecord<string>('sample-project:segment').catch(() => undefined);
+      if (previousDefault === project.value?.id) await navigateModule('segment');
     }
   }
   onScopeDispose(() => { fillHover.clear(); clearTimeout(prepTimer); generation++; client?.dispose(); });

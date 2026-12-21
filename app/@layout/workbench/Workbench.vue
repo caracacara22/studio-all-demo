@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
 import { Icon, Popover, PopoverClose, PopoverContent, PopoverTrigger, Tooltip, TooltipContent, TooltipTrigger } from '@tripo3d/design';
 import { useWorkspace } from '~/@feature/workspace';
 import { useLocale } from '~/@base/locale';
@@ -18,6 +18,10 @@ import { filamentName, filamentSubtitle } from '~/@feature/materials/filaments';
 import MyFilaments from '~/@feature/materials/view/MyFilaments.vue';
 import WorkspaceAssets from './WorkspaceAssets.vue';
 import WorkspaceViewTools from './WorkspaceViewTools.vue';
+import WorkbenchMorePanel from './WorkbenchMorePanel.vue';
+import WorkbenchToolIcon from './WorkbenchToolIcon.vue';
+import { defaultTools, insertAt, readTools, slotHeight, storageKey, tools, type ToolId } from './tool-library';
+import { useToolDrag } from './use-tool-drag';
 import AddPlanFilament from '~/@feature/materials/view/AddPlanFilament.vue';
 const { tr } = useLocale();
 
@@ -31,7 +35,24 @@ function openBase() {
   segmentation.curve.end(); baseActive.value = true;
 }
 const inSegment = computed(() => studio.preparation.activeModule === 'segment');
+const segmentActive = computed(() => !baseActive.value && inSegment.value);
 const inPrint = computed(() => !baseActive.value && !inSegment.value);
+const segmentExpanded = ref(segmentActive.value);
+watch(segmentActive, active => {
+  segmentExpanded.value = active;
+  if (!active) {
+    segmentation.closeJoint();
+    segmentation.resetFarmerDemo();
+  }
+});
+watch(() => !!segmentation.displayPlan, hasResult => {
+  if (segmentActive.value && hasResult) segmentExpanded.value = true;
+});
+function activateSegment() {
+  if (!segmentActive.value) return navigateModule('segment');
+  if (segmentation.jointActive) return segmentation.closeJoint();
+  segmentExpanded.value = !segmentExpanded.value;
+}
 const printPanel = useTemplateRef('printPanel');
 async function navigateModule(target: 'segment' | 'print') {
   if (studio.busy || segmentation.busy || segmentation.editing) return;
@@ -41,14 +62,20 @@ async function navigateModule(target: 'segment' | 'print') {
     return;
   }
   segmentation.curve.end(); baseActive.value = false;
-  if (inSegment.value && segmentation.confirmed && target !== 'segment') await segmentation.forward(target);
+  if (inSegment.value && segmentation.confirmed && !segmentation.farmerDemo && target !== 'segment') await segmentation.forward(target);
   else await studio.navigateModule(target);
 }
 const locale = useLocale();
 const { t } = locale;
 const materialName = (material: MaterialRecord | null) => material ? filamentName(material, locale.language === 'en') : '';
-const modelFaces = computed(() => studio.modelInfo?.nf ?? 0);
-const modelVertices = computed(() => studio.modelInfo?.nw ?? 0);
+const modelFaces = computed(() => (segmentActive.value ? segmentation.demoModelInfo?.faces : undefined) ?? studio.modelInfo?.nf ?? 0);
+const modelVertices = computed(() => (segmentActive.value ? segmentation.demoModelInfo?.vertices : undefined) ?? studio.modelInfo?.nw ?? 0);
+const modelReference = computed(() => {
+  const project = studio.project;
+  if (project?.sourceSample === 'role' || project?.sourceSample === 'segment-role') return '/samples/role-model-reference.jpg';
+  if (project?.sourceSample === 'chicken') return '/samples/cartoon-chicken-reference.png';
+  return undefined;
+});
 const upload = useTemplateRef<HTMLInputElement>('upload');
 const restore = useTemplateRef<HTMLInputElement>('restore');
 const viewport = useTemplateRef('viewport');
@@ -58,6 +85,101 @@ const fillButton = useTemplateRef<HTMLButtonElement>('fillButton');
 const preparingRefine = ref(false);
 const pickerActive = ref(false);
 const addPlanOpen = ref(false);
+
+const moreOpen = ref(false);
+const toolRail = useTemplateRef<HTMLElement>('toolRail');
+const moreButton = useTemplateRef<HTMLButtonElement>('moreButton');
+const morePanel = useTemplateRef('morePanel');
+const dragCopy = useTemplateRef<HTMLElement>('dragCopy');
+const toolOrder = ref<ToolId[]>([...defaultTools]);
+const activeTool = computed<ToolId>(() => baseActive.value ? 'base' : !inSegment.value ? 'print' : segmentation.jointActive ? 'joint' : 'segment');
+const jointNested = computed(() => {
+  const i = toolOrder.value.indexOf('segment');
+  return i >= 0 && toolOrder.value[i + 1] === 'joint';
+});
+const readyTools = computed<Partial<Record<ToolId, boolean>>>(() => {
+  const editorBusy = studio.busy || segmentation.busy || segmentation.editing;
+  return {
+    segment: !segmentation.locked && !segmentation.editing && !!studio.content,
+    joint: segmentActive.value && segmentation.canOpenJoint,
+    base: !editorBusy && !preparingRefine.value,
+    print: !editorBusy && !!studio.content,
+  };
+});
+
+function saveTools(next: ToolId[]) {
+  if (next.length === toolOrder.value.length && next.every((id, i) => id === toolOrder.value[i])) return;
+  toolOrder.value = next;
+  try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* Keep the live configuration when storage is unavailable. */ }
+}
+function placeTool(id: ToolId, index: number) { saveTools(insertAt(toolOrder.value, id, index)); }
+function addTool(id: ToolId) {
+  if (!dragging.value && !toolOrder.value.includes(id)) placeTool(id, toolOrder.value.length);
+}
+function removeTool(id: ToolId) {
+  if (!dragging.value) saveTools(toolOrder.value.filter(item => item !== id));
+}
+const { drag, point: dragPoint, pending: dragPending, moving: dragging, start: startToolDrag, cancel: cancelToolDrag } = useToolDrag(toolRail, toolOrder, placeTool);
+// Cursor movement stays independent of Vue's render work for the workspace.
+watch([dragCopy, dragPoint], ([el, point]) => {
+  if (el) el.style.transform = `translate3d(${point.x}px, ${point.y}px, 0)`;
+}, { flush: 'post' });
+const previewOrder = computed(() => dragging.value && drag.value?.slot != null
+  ? insertAt(toolOrder.value, drag.value.id, drag.value.slot)
+  : toolOrder.value);
+const placeholderAt = ref(0);
+watch(() => drag.value?.slot, slot => { if (slot != null) placeholderAt.value = slot; }, { flush: 'sync' });
+const railOffset = (slot: number) => ({ translate: `0 ${slot * slotHeight}px` });
+function startLibraryDrag(event: PointerEvent, id: ToolId) { startToolDrag(event, id, 'library'); }
+
+function titleFor(id: ToolId) {
+  if (id === 'segment') return tr('模型拆分');
+  if (id === 'joint') return segmentation.displayPlan ? t('Edit connectors', '编辑连接件') : t('Segment the model first', '请先拆分模型');
+  if (id === 'base') return t('Base processing', '底面处理');
+  if (id === 'print') return tools.print.name;
+  return t(`${tools[id].name} · Coming soon`, `${tools[id].name} · 暂未开放`);
+}
+const panelFor: Partial<Record<ToolId, string>> = { segment: 'segment-panel', joint: 'joint-panel', base: 'base-processing-panel', print: 'print-preparation-panel' };
+function openTool(id: ToolId) {
+  if (!readyTools.value[id] || dragging.value) return;
+  if (moreOpen.value) {
+    toggleMore();
+    if (id === activeTool.value) return;
+  }
+  if (id === 'segment') activateSegment();
+  else if (id === 'joint') segmentation.beginConnector();
+  else if (id === 'base') openBase();
+  else if (id === 'print') void navigateModule('print');
+}
+function toggleMore() {
+  if (dragging.value) return;
+  moreOpen.value = !moreOpen.value;
+}
+function handleMoreKey(event: KeyboardEvent) {
+  if (!moreOpen.value || dragPending.value || event.key !== 'Escape' || event.defaultPrevented) return;
+  event.preventDefault(); event.stopImmediatePropagation();
+  if (morePanel.value?.dismissFloating()) return;
+  cancelToolDrag();
+  moreOpen.value = false;
+  void nextTick(() => {
+    moreButton.value?.focus({ preventScroll: true });
+    moreButton.value?.scrollIntoView({ block: 'nearest' });
+  });
+}
+function moveToolByKey(event: KeyboardEvent, id: ToolId) {
+  if (!moreOpen.value) return;
+  event.stopPropagation();
+  if (dragPending.value || !event.altKey || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+  event.preventDefault();
+  const index = toolOrder.value.indexOf(id) + (event.key === 'ArrowUp' ? -1 : 1);
+  placeTool(id, index);
+  const rail = toolRail.value;
+  if (!rail) return;
+  const top = toolOrder.value.indexOf(id) * slotHeight;
+  const bottom = top + slotHeight;
+  if (top < rail.scrollTop) rail.scrollTop = top;
+  else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight;
+}
 function closeAddPlan() { addPlanOpen.value = false; }
 function toggleAddPlan() {
   if (refineDisabled.value) return;
@@ -222,7 +344,7 @@ async function restoreFiles(event: Event) {
 }
 
 function shortcut(event: KeyboardEvent) {
-  if (event.defaultPrevented || baseActive.value) return;
+  if (event.defaultPrevented || baseActive.value || moreOpen.value) return;
   if (event.key === 'Escape' && pickerActive.value) { event.preventDefault(); pickerActive.value = false; return; }
   if (event.key === 'Escape' && addPlanOpen.value) { event.preventDefault(); closeAddPlan(); return; }
   if (event.key === 'Escape' && inPrint.value && refineMode.value) {
@@ -246,16 +368,19 @@ function leave(event: BeforeUnloadEvent) {
 
 onMounted(() => {
   locale.restore();
+  toolOrder.value = readTools();
   try {
     const saved = window.localStorage.getItem('tripo-owned-filaments');
     if (saved) { const ids: unknown = JSON.parse(saved); if (Array.isArray(ids)) ownedIds.value = [...new Set(ids.filter((id): id is string => typeof id === 'string'))]; }
   } catch { /* ignore unavailable local storage */ }
   void studio.initialize();
+  window.addEventListener('keydown', handleMoreKey, true);
   window.addEventListener('keydown', shortcut);
   window.addEventListener('beforeunload', leave);
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleMoreKey, true);
   window.removeEventListener('keydown', shortcut);
   window.removeEventListener('beforeunload', leave);
 });
@@ -297,30 +422,65 @@ onBeforeUnmount(() => {
 
     <div class="studio-body" :class="{ 'studio-body-print': !baseActive && studio.preparation.activeModule === 'print', 'studio-body-base': baseActive }">
       <aside class="studio-left-shell">
-        <button class="workspace-switcher" type="button" disabled><span>3D Printing Workspace <em>New</em></span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 8h15l-4-4M20 16H5l4 4" /></svg></button>
-        <nav class="studio-left-menu" aria-label="Studio tools">
-          <button class="studio-menu-item" type="button" disabled :title="t('Image · Coming soon', 'Image · 暂未开放')">
-            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M13 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-8" /><circle cx="8" cy="9" r="1.5" fill="currentColor" stroke="none" /><path d="m4 18 5-5 4 4 3-3 5 5M18 2l1.3 3.7L23 7l-3.7 1.3L18 12l-1.3-3.7L13 7l3.7-1.3Z" /></svg>
-            <span>Image</span>
-          </button>
-          <button class="studio-menu-item" type="button" disabled :title="t('Model · Coming soon', 'Model · 暂未开放')"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="m9 6 2.7 6.3L18 15l-6.3 2.7L9 24l-2.7-6.3L0 15l6.3-2.7ZM19 0l1.5 4.5L25 6l-4.5 1.5L19 12l-1.5-4.5L13 6l4.5-1.5Z" transform="translate(1 0) scale(.88)" /></svg><span>Model</span></button>
-          <button class="studio-menu-item" :class="{ active: !baseActive && inSegment }" type="button" :disabled="studio.busy || segmentation.busy || !studio.content" :aria-current="!baseActive && inSegment ? 'page' : undefined" aria-controls="segment-panel" :title="tr('模型拆分')" @click="navigateModule('segment')"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2 22 7 12 12 2 7ZM2 10l8.5 4.3V23L2 18.5Zm20 0-8.5 4.3V23l8.5-4.5Z" /></svg><span>Segment</span></button>
-          <button class="studio-menu-item" type="button" disabled title="Joint"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9" /><circle cx="12" cy="12" r="4" /><path d="m5 5 4 4m6 6 4 4M5 19l4-4m6-6 4-4" /></svg><span>Joint</span></button>
-          <button class="studio-menu-item" :class="{ active: baseActive }" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || preparingRefine" :aria-current="baseActive ? 'page' : undefined" aria-controls="base-processing-panel" :title="t('Base processing', '底面处理')" @click="openBase">
-            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="7" rx="9" ry="4" /><path d="M3 7v9c0 5 18 5 18 0V7M3 12c0 5 18 5 18 0M8 16v4m8-4v4" /></svg>
-            <span>Base</span>
-          </button>
-          <button class="studio-menu-item" :class="{ active: !baseActive && !inSegment }" type="button" :disabled="studio.busy || segmentation.busy || segmentation.editing || !studio.content" :aria-current="!baseActive && !inSegment ? 'page' : undefined" aria-controls="print-preparation-panel" @click="navigateModule('print')">
-            <svg class="studio-module-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3h18M6 3v16H3v3h18v-3h-3V3M9 4v4h6V4M12 8v3M6 19h12" /><path d="m12 12 3 1.5v3L12 18l-3-1.5v-3Zm0 3v3m-3-4.5 3 1.5 3-1.5" /></svg>
-            <span>3D Print</span>
-          </button>
-          <button class="studio-menu-item" type="button" disabled title="More"><svg class="studio-module-icon" viewBox="0 0 24 24" fill="currentColor"><rect x="3" y="3" width="6" height="6" rx="1" /><rect x="15" y="3" width="6" height="6" rx="1" /><rect x="3" y="15" width="6" height="6" rx="1" /><path d="M17 13h2v4h4v2h-4v4h-2v-4h-4v-2h4Z" /></svg><span>More</span></button>
-          <span class="studio-menu-spacer" />
+        <button class="workspace-switcher" type="button" disabled><span>Manual Mode</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6"><path d="M4 8h15l-4-4M20 16H5l4 4" /></svg></button>
+        <nav ref="toolRail" class="studio-left-menu" :class="{ configuring: moreOpen, 'rail-grabbing': dragging }" aria-label="Studio tools">
+          <TransitionGroup tag="div" name="rail-tools" class="tool-rail-list" :style="moreOpen ? { height: `${(previewOrder.length + 1) * slotHeight}px` } : undefined">
+            <div
+              v-for="id in toolOrder" v-show="moreOpen || id !== 'joint' || !jointNested || segmentExpanded"
+              :id="id === 'joint' && jointNested ? 'segment-submenu' : undefined" :key="id" class="tool-rail-entry" :class="{
+                'nested-joint': id === 'joint' && jointNested && !moreOpen,
+                'segment-entry-wrap': id === 'segment',
+                'segment-has-joint': id === 'segment' && jointNested && !moreOpen && activeTool === 'joint',
+                'tool-lifted': drag?.origin === 'rail' && drag.id === id && dragging,
+                'tool-in-slot': drag?.origin === 'rail' && drag.id === id && dragging && drag.slot !== null,
+                'tool-landing': drag?.phase === 'land' && drag.id === id,
+              }" :data-tool="id" :style="moreOpen ? railOffset(previewOrder.indexOf(id)) : undefined"
+              @pointerdown="moreOpen && !($event.target as Element).closest('.remove-tool') && startToolDrag($event, id, 'rail')"
+            >
+              <button
+                class="studio-menu-item" :class="{ active: !moreOpen && activeTool === id, 'segment-entry': id === 'segment', 'joint-entry': id === 'joint' }"
+                type="button" :disabled="!moreOpen && !readyTools[id]" :aria-disabled="moreOpen && !readyTools[id] || undefined"
+                :aria-current="!moreOpen && activeTool === id ? 'page' : undefined"
+                :aria-expanded="id === 'segment' && jointNested && !moreOpen ? segmentExpanded : undefined"
+                :aria-controls="id === 'segment' && jointNested && !moreOpen ? 'segment-submenu' : panelFor[id]"
+                :title="moreOpen ? undefined : titleFor(id)" @click="openTool(id)" @keydown="moveToolByKey($event, id)"
+              >
+                <WorkbenchToolIcon :id="id" class="studio-module-icon" />
+                <span>{{ tools[id].name }}</span>
+                <svg v-if="id === 'segment' && jointNested && !moreOpen" class="segment-caret" viewBox="0 0 10 6" fill="currentColor" aria-hidden="true"><path d="M1.5 0h7a1 1 0 0 1 .75 1.66l-3.5 4a1 1 0 0 1-1.5 0l-3.5-4A1 1 0 0 1 1.5 0Z" /></svg>
+              </button>
+              <button
+                v-if="moreOpen" class="remove-tool" type="button"
+                :aria-label="t(`Remove ${tools[id].name}`, `移除 ${tools[id].name}`)" @click.stop="removeTool(id)"
+              >
+                <svg viewBox="0 0 12 12" aria-hidden="true"><path d="M3 6h6" /></svg>
+              </button>
+            </div>
+            <button
+              key="more" ref="moreButton" class="studio-menu-item more-entry" :class="{ active: moreOpen }" type="button"
+              :style="moreOpen ? railOffset(previewOrder.length) : undefined"
+              :aria-expanded="moreOpen" aria-controls="workbench-more-panel" @click="toggleMore"
+            >
+              <WorkbenchToolIcon id="more" class="studio-module-icon" />
+              <span>More</span>
+            </button>
+            <div
+              v-if="moreOpen" key="insertion" class="tool-insertion" :class="{ visible: dragging && drag?.slot != null }"
+              :style="railOffset(placeholderAt)" aria-hidden="true"
+            >
+              <WorkbenchToolIcon v-if="drag" :id="drag.id" class="studio-module-icon" />
+            </div>
+          </TransitionGroup>
         </nav>
 
-        <BasePanel v-if="baseActive" :tool="base" />
-        <SegmentPanel v-else-if="inSegment" :seg="segmentation" />
-        <PrintPreparation v-else ref="printPanel" @repair-complete="finishAutoFix">
+        <WorkbenchMorePanel
+          v-if="moreOpen" ref="morePanel" :order="toolOrder" :dragging="dragging"
+          :drag-source="drag?.origin === 'library' && dragging ? drag.id : null"
+          @add="addTool" @drag-start="startLibraryDrag"
+        />
+        <BasePanel v-if="baseActive" v-show="!moreOpen" :tool="base" />
+        <SegmentPanel v-else-if="inSegment" v-show="!moreOpen" :seg="segmentation" />
+        <PrintPreparation v-else v-show="!moreOpen" ref="printPanel" @repair-complete="finishAutoFix">
           <section class="print-multicolor" :aria-label="t('Multicolor', '多色')">
             <h2>{{ t('Multicolor', '多色') }}</h2>
             <div class="match-card">
@@ -385,8 +545,8 @@ onBeforeUnmount(() => {
           <ClientOnly><ModelViewport v-show="inPrint" ref="viewport" :content="studio.content" :display="studio.display" :surfaces="studio.surfaces" :settings="printViewportSettings" :validation-surface="studio.validationSurface" :selection="studio.selection" :fill-preview="studio.fillPreview" :plan-highlight="studio.planHighlight" :busy="studio.busy" :picker="pickerActive" :editing-blocked="addPlanOpen" @hover="studio.previewFill" @select="studio.selectRefinement" @pick="pickRefinement" @error="studio.report" @stroke="studio.stroke" @fill="studio.fill" /></ClientOnly>
           <ClientOnly><SegmentViewport v-if="!baseActive && inSegment && studio.content" :key="studio.content.id" :content="studio.content" :seg="segmentation" /></ClientOnly>
           <ClientOnly><BaseViewport v-if="baseActive" :tool="base" /></ClientOnly>
-          <WorkspaceViewTools :faces="modelFaces" :vertices="modelVertices">
-            <SegmentPartList v-if="!baseActive && inSegment && segmentation.displayPlan && !segmentation.editing" :key="studio.content?.id" :seg="segmentation" />
+          <WorkspaceViewTools :faces="modelFaces" :vertices="modelVertices" :reference="modelReference">
+            <SegmentPartList v-if="segmentActive && segmentation.displayPlan && !segmentation.editing" :key="studio.content?.id" :seg="segmentation" />
           </WorkspaceViewTools>
           <template v-if="inPrint">
           <div v-if="printView !== null && !refineMode" class="viewer-mode-bar">
@@ -506,10 +666,82 @@ onBeforeUnmount(() => {
 
       <WorkspaceAssets />
     </div>
+    <Teleport to="body">
+      <div v-if="dragging" class="tool-drag-shield" aria-hidden="true" @wheel.stop.prevent />
+      <div
+        v-if="drag" ref="dragCopy" class="tool-drag-copy" :class="drag.phase" aria-hidden="true"
+      >
+        <div class="studio-menu-item">
+          <WorkbenchToolIcon :id="drag.id" class="studio-module-icon" />
+          <span>{{ tools[drag.id].name }}</span>
+        </div>
+      </div>
+    </Teleport>
   </main>
 </template>
 
 <style scoped>
+.tool-rail-list { position:relative; flex:none; width:100%; min-height:0 }
+.tool-rail-entry { position:relative; width:100%; flex:none }
+.tool-rail-list .studio-menu-item { width:100%; transition:background .16s, color .16s }
+.tool-rail-list .studio-menu-item:focus-visible { outline-offset:-2px }
+.segment-entry-wrap { border-top:1px solid #111216 }
+.segment-has-joint .segment-entry { background:#26272c }
+.nested-joint { height:62px; overflow:hidden; background:#212226; border-bottom:1px solid #111216; transition:height .18s ease, opacity .15s ease }
+.nested-joint:is(.rail-tools-enter-from,.rail-tools-leave-to) { height:0 }
+.nested-joint .joint-entry { height:100%; min-height:0; gap:5px }
+.nested-joint .studio-module-icon { width:15px; height:15px }
+.nested-joint .joint-entry.active { background:#212226 }
+.joint-entry:disabled { color:#86878d }
+.segment-entry { gap:4px }
+.segment-caret { width:7px; height:5px; margin-top:2px; transition:transform .18s ease }
+.segment-entry[aria-expanded=false] .segment-caret { transform:rotate(-90deg) }
+.configuring { overflow-anchor:none; overscroll-behavior:contain }
+.configuring :is(.tool-rail-entry,.more-entry,.tool-insertion) { position:absolute; inset:0 0 auto; width:100%; height:74px; border:0; transition:translate .18s cubic-bezier(.22,.7,.3,1), opacity .16s ease-out }
+.configuring :is(.tool-rail-entry,.more-entry) { z-index:1 }
+.configuring .tool-rail-entry .studio-menu-item { cursor:grab; touch-action:none; user-select:none }
+.rail-grabbing .studio-menu-item { cursor:grabbing; pointer-events:none; background:transparent }
+.tool-rail-entry.tool-lifted { opacity:.4 }
+.tool-rail-entry.tool-in-slot { opacity:0 }
+.remove-tool {
+  position:absolute; z-index:2; top:4px; right:3px; width:19px; height:19px;
+  display:grid; place-items:center; padding:0; border-radius:50%; opacity:0; pointer-events:none;
+  color:#f3f3f4; background:#3c3d41; box-shadow:0 1px 6px #0005; transition:opacity .14s, background .14s;
+}
+.remove-tool svg { width:12px; height:12px; stroke:currentColor; stroke-width:1.7; stroke-linecap:round }
+.tool-rail-entry:hover .remove-tool,.remove-tool:focus-visible { opacity:1; pointer-events:auto }
+.remove-tool:hover { background:#525359 }
+.rail-grabbing .remove-tool { opacity:0; pointer-events:none }
+.rail-tools-enter-from,.rail-tools-leave-to { opacity:0 }
+.rail-tools-leave-active { pointer-events:none }
+.tool-rail-list .more-entry { border:0 }
+.tool-rail-list .more-entry.active { color:#f2f2f2 }
+.tool-insertion { display:grid; place-items:center; opacity:0; pointer-events:none; color:var(--yellow) }
+.tool-insertion::before { content:''; position:absolute; inset:3px; border:1px dashed var(--yellow); border-radius:10px; background:#ffcf0017 }
+.tool-insertion .studio-module-icon { position:relative; opacity:.6 }
+.tool-insertion.visible { opacity:1 }
+.tool-drag-shield { position:fixed; inset:0; z-index:50; cursor:grabbing; touch-action:none }
+.tool-drag-copy { position:fixed; z-index:51; left:0; top:0; pointer-events:none; will-change:transform }
+.tool-drag-copy .studio-menu-item {
+  translate:-50% -50%; display:flex; width:54px; height:74px; padding:7px 0;
+  border-radius:11px; border:1px solid #ffffff24; color:#f8f8f9; background:#303136;
+  box-shadow:0 9px 22px #0008; animation:tool-lift .14s ease-out both;
+}
+.tool-drag-copy:is(.land,.return) { transition:transform .21s cubic-bezier(.22,.76,.26,1) }
+.tool-drag-copy:is(.land,.return) .studio-menu-item { animation:tool-land .21s ease-out both }
+.tool-landing .studio-menu-item { animation:tool-reveal .22s ease-out both }
+@keyframes tool-lift { from { scale:1; opacity:.75 } to { scale:1.08; opacity:1 } }
+@keyframes tool-land { 0% { scale:1.08; opacity:1 } 73% { scale:1; opacity:.93 } 100% { scale:.98; opacity:0 } }
+@keyframes tool-reveal { from { opacity:.55 } to { opacity:1 } }
+.studio-viewer .viewer-mode-bar { right:0 }
+@container (max-width:480px) {
+  .studio-viewer .viewer-mode-bar { left:124px; right:64px }
+  .viewer-mode-bar .viewer-modes { max-width:100% }
+}
+@media(prefers-reduced-motion:reduce) {
+  .tool-rail-list :is(.tool-rail-entry,.studio-menu-item,.segment-caret,.tool-insertion,.remove-tool),.tool-drag-copy:is(.land,.return) { transition:none }
+  .tool-drag-copy .studio-menu-item,.tool-drag-copy:is(.land,.return) .studio-menu-item,.tool-landing .studio-menu-item { animation:none }
+}
 .print-tools {
   position: absolute;
   z-index: 7;

@@ -32,7 +32,8 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   const normal = computed<Point3>(() => axisNormals[direction.value]);
   const rotation = computed<PlaneRotation>(() => new Quaternion().setFromUnitVectors(new Vector3(0, 1, 0), new Vector3(...normal.value)).toArray());
   const view = ref<'preview' | 'result'>('preview'), busy = ref(false), failure = ref('');
-  const mode = ref<'flatten' | 'add'>('flatten');
+  const mode = ref<'flatten' | 'add'>('add');
+  const basePrompt = ref('');
   const baseShape = ref<BaseShape>('round'), baseWidth = ref(36), baseDepth = ref(36), baseHeight = ref(8), baseAdded = ref(false);
   const baseScale = ref(1), baseRotationY = ref(0);
   const baseAsset = shallowRef<BaseAsset | null>(null), baseAssetLoading = ref(false), baseAssetError = ref(''), baseAssetOriginal = ref(false);
@@ -121,6 +122,7 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   function invalidate() { cancel(); result.value = null; exportedResult.value = null; failure.value = ''; view.value = 'preview'; }
   watch([direction, depthRatio, flip], invalidate, { flush: 'sync' });
   function reset() {
+    basePrompt.value = '';
     joinedBaseText.value = null; textAdded.value = false; textAnchor = null; textSurfaceDragging = false; textSurfaceHeld.value = false;
     if (customBaseLoading.value) { baseAssetRequest++; customBaseLoading.value = false; }
     customBaseError.value = '';
@@ -461,7 +463,13 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   watch(() => [content()?.id, height(), active()] as const, ([id, size, enabled]) => {
     if (enabled && (!source.value || currentSize !== size || source.value.id !== id)) syncCurrent();
   }, { immediate: true });
-  watch(active, enabled => { if (!enabled) { dragging.value = false; baseSelected.value = false; textSelected.value = false; cancel(); } });
+  watch(active, enabled => {
+    if (enabled) {
+      setMode('add');
+      return;
+    }
+    dragging.value = false; baseSelected.value = false; textSelected.value = false; cancel();
+  });
   async function apply() {
     if (mode.value === 'add') { await addBase(); return; }
     if (!source.value || busy.value || empty.value) return;
@@ -505,6 +513,6 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
     exportedResult.value = result.value; exportedScale.value = scale.value;
   }
   onScopeDispose(() => { cancel(); baseAssetRequest++; baseAssets.dispose(); ownedCustomBases.forEach(asset => asset.dispose()); ownedCustomBases.clear(); });
-  return reactive({ source, result, direction, normal, rotation, pivot, planeCenter, dragging, depthMin, depthMax, depthMM, flip, scale, view, busy, failure, span, plane, dimensions, empty, issues, canExport, unsaved, mode, customBase, customBaseName, customBaseSize, customBaseLoading, customBaseError, importCustomBase, baseShape, baseWidth, baseDepth, baseHeight, baseScale, baseRotationY, baseTransform, baseBottom, baseAdded, baseMesh, baseReady, baseAsset, baseIsAsset, baseAssetOriginal, baseAssetLoading, baseAssetError, retryBaseAsset, restoreBaseAppearance, basePosition, basePivot, baseColor, baseSelected, setBasePosition, setBaseWorldCenter, setBaseColor, selectBase, setMode, setBaseShape, setBaseDimension, setBaseScale, setBaseRotationY, addBase, setDirection, setDepthMM, setDimension, apply, reset, cancel, exportSTL, joinedBaseText, textContent, textAdded, textSelected, textFont, textScale, textColor, textPosition, textPivot, textWorldScale, textWorldHeight, textSnapped, textMetrics, textMeshData, textTransform, textOrientation, textContact, textSurfaceAttached, textCurved, textSurfaceHint, textSurfaceHeld, retainTextSurface, beginTextSurfaceDrag, endTextSurfaceDrag, setTextSurfaceFromRay, textReady, textError, setTextContent, setTextFont, setTextColor, setTextScale, setTextPosition, setTextWorldPosition, addText, removeText, selectText });
+  return reactive({ source, result, direction, normal, rotation, pivot, planeCenter, dragging, depthMin, depthMax, depthMM, flip, scale, view, busy, failure, span, plane, dimensions, empty, issues, canExport, unsaved, mode, basePrompt, customBase, customBaseName, customBaseSize, customBaseLoading, customBaseError, importCustomBase, baseShape, baseWidth, baseDepth, baseHeight, baseScale, baseRotationY, baseTransform, baseBottom, baseAdded, baseMesh, baseReady, baseAsset, baseIsAsset, baseAssetOriginal, baseAssetLoading, baseAssetError, retryBaseAsset, restoreBaseAppearance, basePosition, basePivot, baseColor, baseSelected, setBasePosition, setBaseWorldCenter, setBaseColor, selectBase, setMode, setBaseShape, setBaseDimension, setBaseScale, setBaseRotationY, addBase, setDirection, setDepthMM, setDimension, apply, reset, cancel, exportSTL, joinedBaseText, textContent, textAdded, textSelected, textFont, textScale, textColor, textPosition, textPivot, textWorldScale, textWorldHeight, textSnapped, textMetrics, textMeshData, textTransform, textOrientation, textContact, textSurfaceAttached, textCurved, textSurfaceHint, textSurfaceHeld, retainTextSurface, beginTextSurfaceDrag, endTextSurfaceDrag, setTextSurfaceFromRay, textReady, textError, setTextContent, setTextFont, setTextColor, setTextScale, setTextPosition, setTextWorldPosition, addText, removeText, selectText });
 }
 export type BaseProcessingController = ReturnType<typeof useBaseProcessing>;

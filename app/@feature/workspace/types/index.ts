@@ -25,7 +25,7 @@ export interface PrintProject {
   viewerSettings?: ViewerSettings;
   validationMaterial?: MaterialRecord | null;
   preparation?: PreparationState;
-  sourceSample?: 'chicken' | 'turkey' | 'role';
+  sourceSample?: 'chicken' | 'turkey' | 'role' | 'segment-role';
   segmentation?: SegmentDocument | null;
   segmentSourceId?: string;
   segmentOpenPieces?: number;

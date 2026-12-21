@@ -6,6 +6,9 @@ import type { useWorkspace } from '~/@feature/workspace/use-workspace';
 import { assignFaces, connectedPieces, extractGroup, faceColors, geometryKey, suggestReferenceGeometry, validatePlan } from './geometry';
 import { applyPreviewToGeometry, assignPixels, chickenReference, connectedPixels, legacyChickenReference, makeReferenceMask, mergePlanGroups, presetTarget, previewGroupMapping, promptExamples, readReference, referenceGroups, splitProblem, suggestedPrompt, validateMask } from './reference';
 import { useSurfaceCurve } from './use-surface-curve';
+import { useConnectors } from './connectors';
+import type { FarmerSplit } from './farmer-demo';
+import { panelPlan, type PanelSplit } from './panel-split';
 import { freshDraft, markerColors, optionsKey, type SegmentDocument, type SegmentMode, type SegmentOptions, type SegmentPlan } from './types';
 
 const copy = <T>(value: T): T => JSON.parse(JSON.stringify(value));
@@ -25,11 +28,18 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
   const meshHistory = shallowRef<SegmentPlan[]>([]), meshFuture = shallowRef<SegmentPlan[]>([]);
   const selectTool = ref<'region' | 'lasso' | 'brush' | 'pan'>('region'), selectAction = ref<'replace' | 'add' | 'subtract'>('replace'), radius = ref(22), targetGroup = ref(0), newName = ref('');
   const confirmPrompt = ref(false);
-  const splitMethod = ref<'custom' | 'auto'>('custom'), automaticDetail = ref<'coarse' | 'standard' | 'fine'>('standard'), composerOpen = ref(true);
-  const autoBusy = ref(false), autoComplete = ref(false);
-  let autoRun = 0;
+  const splitMethod = ref<'custom' | 'auto'>('custom'), automaticDetail = ref<SegmentOptions['detail']>('coarse'), composerOpen = ref(true);
+  const autoBusy = computed(() => busy.value && processingLabel.value === '拆分中…' && splitMethod.value === 'auto');
+  const autoComplete = ref(false);
   let colors: Float32Array | undefined, inputKey = '', editStage: 'input' | 'plan' | 'result' = 'plan';
-  const doc = computed(() => studio.segmentation);
+  const farmerDemo = computed(() => studio.project?.sourceSample === 'segment-role');
+  const farmerDocument = shallowRef<SegmentDocument | null>(null);
+  const farmerResult = shallowRef<FarmerSplit | null>(null);
+  let farmerSession = 0;
+  const displayMesh = computed(() => farmerResult.value?.mesh ?? studio.content?.mesh);
+  const demoNormals = computed(() => farmerResult.value?.normals);
+  const demoModelInfo = computed(() => farmerResult.value && { faces: farmerResult.value.labels.length, vertices: farmerResult.value.vertexCount });
+  const doc = computed(() => farmerDemo.value ? farmerDocument.value : studio.segmentation);
   const mode = computed(() => doc.value?.mode ?? 'parts');
   const draft = computed(() => doc.value?.drafts[mode.value]);
   const options = computed(() => draft.value?.options ?? freshDraft().options);
@@ -47,39 +57,50 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
   const stale = computed(() => editing.value ? editorStale.value : !!staleReason.value);
   const confirmed = computed(() => !!draft.value?.result?.confirmed && !stale.value && !splitBlocked.value);
   const supported = computed(() => studio.project?.sourceSample === 'chicken');
-  const colorAvailable = computed(() => supported.value && !!reference.value);
-  const locked = computed(() => busy.value || autoBusy.value || studio.busy || studio.prepSaving);
+  const colorAvailable = computed(() => farmerDemo.value || (supported.value && !!reference.value));
+  const locked = computed(() => busy.value || studio.busy || studio.prepSaving);
   const resultEditing = computed(() => !!plan.value && !editing.value && !stale.value && !splitBlocked.value);
   const nextGroupId = computed(() => Math.max(-1, ...(plan.value?.groups.map(g => g.id) ?? [])) + 1);
   const editorTarget = computed(() => editorNewPart.value !== null ? { id: nextGroupId.value, name: editorNewPart.value, color: markerColors[nextGroupId.value % markerColors.length]! } : plan.value?.groups.find(g => g.id === targetGroup.value));
   const brushColor = computed(() => newBrushPart.value ? markerColors[nextGroupId.value % markerColors.length]! : plan.value?.groups.find(g => g.id === brushGroup.value)?.color ?? '#83b8ff');
   const canUndo = computed(() => editing.value ? history.value.length > 0 : !stale.value && meshHistory.value.length > 0);
   const canRedo = computed(() => editing.value ? future.value.length > 0 : !stale.value && meshFuture.value.length > 0);
-  const pieces = computed(() => !editing.value && plan.value && !plan.value.mappingDirty && !stale.value && studio.content ? connectedPieces(studio.content.mesh, plan.value) : []);
-  const displayPieces = computed(() => displayPlan.value && studio.content ? connectedPieces(studio.content.mesh, displayPlan.value) : []);
+  const displayPieces = computed(() => displayPlan.value && displayMesh.value ? connectedPieces(displayMesh.value, displayPlan.value) : []);
+  const pieces = computed(() => {
+    const current = plan.value, mesh = displayMesh.value;
+    if (editing.value || !current || current.mappingDirty || stale.value || !mesh) return [];
+    return current === displayPlan.value ? displayPieces.value : connectedPieces(mesh, current);
+  });
   const displayPending = computed(() => !!displayPlan.value && (!draft.value?.plan || !!staleReason.value));
   const openPieces = computed(() => pieces.value.filter(p => p.boundary || p.nonManifold).length);
   const groupCounts = computed(() => { const counts = new Map<number, number>(); for (const label of plan.value?.labels ?? []) counts.set(label, (counts.get(label) ?? 0) + 1); return counts; });
   const pixelCounts = computed(() => { const counts = new Map<number, number>(); for (const label of plan.value?.mask?.labels ?? []) if (label >= 0) counts.set(label, (counts.get(label) ?? 0) + 1); return counts; });
-  const selected = computed(() => editing.value ? Uint32Array.from(selectedFaces.value) : Uint32Array.from((plan.value?.labels ?? []).flatMap((id, f) => selectedGroups.value.includes(id) ? [f] : [])));
+  const selected = computed(() => {
+    if (editing.value) return Uint32Array.from(selectedFaces.value);
+    if (!selectedGroups.value.length) return new Uint32Array();
+    return Uint32Array.from((plan.value?.labels ?? []).flatMap((id, f) => selectedGroups.value.includes(id) ? [f] : []));
+  });
 
   watch(() => studio.content?.id, () => {
-    displayPlan.value = null; autoRun++; autoBusy.value = false; autoComplete.value = false; composerOpen.value = true;
-    colors = undefined; inputKey = studio.content ? geometryKey(studio.content.mesh) : '';
-    editing.value = false; editPlan.value = null; baseline2d.value = null; previewing2d.value = false; editorPrompt.value = ''; editorSettings.value = null; confirmPreviewRefresh.value = false; selectedGroups.value = []; selectedFaces.value = []; selectedPixels.value = []; hidden.value = []; solo.value = null; explosion.value = 0;
-    resetMeshTools();
-    message.value = ''; error.value = ''; confirmPrompt.value = false;
+    colors = undefined;
+    inputKey = studio.content ? geometryKey(studio.content.mesh) : '';
+    resetSessionView();
+    farmerSession++;
+    farmerResult.value = null;
+    farmerDocument.value = farmerDemo.value ? blankDocument() : null;
+    if (farmerDemo.value) return;
+
     const saved = studio.segmentation;
     if (saved && saved.version === 1 && saved.geometryKey === inputKey && saved.drafts?.parts && saved.drafts?.colors) {
       try { for (const d of Object.values(saved.drafts)) { if (d.plan) validatePlan(d.plan, studio.content!.mesh); if (d.result) validatePlan(d.result.plan, studio.content!.mesh); } }
       catch { error.value = '保存的拆分方案不匹配，已恢复为空白方案。'; studio.segmentation = null; }
     } else if (saved) { error.value = '模型版本已变化，请重新生成拆分方案。'; studio.segmentation = null; }
-    if (!studio.segmentation && studio.content) studio.segmentation = { version: 1, geometryKey: inputKey, mode: 'parts', drafts: { parts: freshDraft(), colors: freshDraft() } };
+    if (!studio.segmentation && studio.content) studio.segmentation = blankDocument();
     if (studio.segmentation && studio.project?.sourceSample === 'chicken') {
       const next = copy(studio.segmentation); next.reference = copy(chickenReference);
       for (const m of ['parts', 'colors'] as const) {
         const current = next.drafts[m];
-        if (!current.options.prompt.trim() || current.options.prompt.trim() === promptExamples[m][0]) {
+        if (current.options.prompt.trim() === promptExamples[m][0]) {
           const previousKey = optionsKey(m, current.options);
           current.options.prompt = suggestedPrompt(m);
           // Expanding the default wording preserves any matching saved split and confirmation.
@@ -95,6 +116,8 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
     restoreStage();
     sourceView.value = !draft.value?.plan;
     updateDisplayPlan(draft.value?.plan);
+    splitMethod.value = draft.value?.plan?.autoDetail ? 'auto' : 'custom';
+    automaticDetail.value = draft.value?.plan?.autoDetail ?? 'coarse';
     composerOpen.value = !displayPlan.value;
   }, { immediate: true });
 
@@ -105,16 +128,64 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
 
   function updateDisplayPlan(next: SegmentPlan | null | undefined) {
     if (next?.mappingDirty) displayPlan.value = null;
-    else if (next && studio.content && next.key === inputKey && next.labels.length === studio.content.mesh.positions.length / 9) displayPlan.value = next;
+    else if (next && displayMesh.value && next.key === doc.value?.geometryKey && next.labels.length === displayMesh.value.positions.length / 9) displayPlan.value = next;
+  }
+  function blankDocument(): SegmentDocument {
+    return { version: 1, geometryKey: inputKey, mode: 'parts', drafts: { parts: freshDraft(), colors: freshDraft() } };
+  }
+  function resetSessionView() {
+    displayPlan.value = null;
+    sourceView.value = true;
+    stage.value = 'input';
+    splitMethod.value = 'custom';
+    automaticDetail.value = 'coarse';
+    composerOpen.value = true;
+    autoComplete.value = false;
+    editing.value = false;
+    editPlan.value = null;
+    baseline2d.value = null;
+    previewing2d.value = false;
+    editorPrompt.value = '';
+    editorSettings.value = null;
+    confirmPreviewRefresh.value = false;
+    selectedGroups.value = [];
+    selectedFaces.value = [];
+    selectedPixels.value = [];
+    hidden.value = [];
+    solo.value = null;
+    explosion.value = 0;
+    resetMeshTools();
+    message.value = '';
+    error.value = '';
+    confirmPrompt.value = false;
+  }
+  function resetFarmerDemo() {
+    if (!farmerDemo.value) return;
+    farmerSession++;
+    resetSessionView();
+    farmerResult.value = null;
+    farmerDocument.value = blankDocument();
   }
 
-  function resetMeshTools() { meshHistory.value = []; meshFuture.value = []; meshTool.value = 'select'; newBrushPart.value = false; brushGroup.value = 0; }
+  function resetMeshTools() {
+    meshHistory.value = []; meshFuture.value = []; meshTool.value = 'select'; newBrushPart.value = false; brushGroup.value = 0;
+  }
   function change(action: (next: SegmentDocument) => void) {
     if (!doc.value) return;
-    const next = copy(doc.value); action(next); studio.segmentation = next;
+    const next = copy(doc.value);
+    action(next);
+    setDocument(next);
+  }
+  function setDocument(next: SegmentDocument) {
+    if (farmerDemo.value) {
+      farmerDocument.value = next;
+      return;
+    }
+    studio.segmentation = next;
     studio.preparation.engaged = true; studio.saved = false;
   }
   async function persist() {
+    if (farmerDemo.value) return true;
     const modelId = studio.content?.id;
     // A queued workspace autosave can start while segmentation awaits texture
     // decoding. Finish that snapshot before explicitly saving the latest result.
@@ -167,15 +238,53 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
     // No face labels or mesh extraction until explicit confirmation in the dialog.
     return { key: inputKey, optionsKey: optionsKey(mode.value, settings), labels: [], groups, mask, edited: false, method: 'reference-demo-v1' };
   }
-  function commitSplit(next: SegmentPlan, settings: SegmentOptions) {
-    change(d => { const value = d.drafts[mode.value]; if (value.plan) value.previousPlan = copy(value.plan); value.options = settings; value.plan = next; value.result = { plan: copy(next), createdAt: new Date().toISOString(), confirmed: false }; });
+  function commitSplit(next: SegmentPlan, settings: SegmentOptions, resultMode = mode.value) {
+    change(d => {
+      d.geometryKey = next.key;
+      d.mode = resultMode;
+      const value = d.drafts[resultMode];
+      if (value.plan) value.previousPlan = copy(value.plan);
+      value.options = settings;
+      value.plan = next;
+      value.result = { plan: copy(next), createdAt: new Date().toISOString(), confirmed: false };
+    });
+    autoComplete.value = !!next.autoDetail;
     stage.value = 'plan'; sourceView.value = false; composerOpen.value = false; selectedGroups.value = []; hidden.value = []; solo.value = null; explosion.value = 0;
     resetMeshTools(); brushGroup.value = next.groups[0]?.id ?? 0;
   }
-  async function split() {
-    if (!supported.value || editing.value || locked.value) return;
+  async function split(input?: PanelSplit) {
+    if ((!input && !supported.value && !farmerDemo.value) || editing.value || locked.value || !studio.content) return;
+    autoComplete.value = false;
     curve.end();
     await task(async () => {
+      if (farmerDemo.value) {
+        const session = farmerSession;
+        const { loadFarmerSplit } = await import('./farmer-demo');
+        await showProcessing();
+        const asset = await loadFarmerSplit();
+        if (session !== farmerSession || !farmerDemo.value) return;
+        const resultMode = input?.mode ?? mode.value;
+        const settings = { ...options.value, prompt: input?.prompt ?? options.value.prompt };
+        farmerResult.value = asset;
+        commitSplit({
+          key: asset.key, optionsKey: optionsKey(resultMode, settings), method: 'surface-demo-v1',
+          groups: copy(asset.groups), labels: [...asset.labels], edited: false, autoDetail: input?.autoDetail,
+        }, settings, resultMode);
+        return;
+      }
+      if (input && studio.content && doc.value) {
+        const model = studio.content, chicken = supported.value;
+        const settings = { ...doc.value.drafts[input.mode].options, prompt: input.prompt, detail: 'standard' as const };
+        await showProcessing();
+        const samples = colors ?? await faceColors(model.mesh);
+        if (studio.content?.id !== model.id) return;
+        colors = samples;
+        const next = panelPlan(model.mesh, chicken, input, settings, samples);
+        validatePlan(next, model.mesh);
+        commitSplit(next, settings, input.mode);
+        await persist();
+        return;
+      }
       if (!studio.content || !reference.value) throw new Error('请先选择有生成参考图的小鸡示例。');
       const settings = { ...options.value, detail: 'standard' as const };
       await showProcessing();
@@ -185,9 +294,9 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
         return;
       }
       colors ??= await faceColors(studio.content.mesh);
-      const input = await readReference(reference.value);
+      const referenceImage = await readReference(reference.value);
       const next = suggestReferenceGeometry(studio.content.mesh, mode.value, settings, colors);
-      next.mask = makeReferenceMask(input.data, input.width, input.height, mode.value, settings, reference.value.id);
+      next.mask = makeReferenceMask(referenceImage.data, referenceImage.width, referenceImage.height, mode.value, settings, reference.value.id);
       next.groups = referenceGroups(mode.value, [...next.labels, ...next.mask.labels], presetTarget(mode.value, settings.prompt));
       validateMask(next.mask, next.groups, reference.value.id);
       const count = connectedPieces(studio.content.mesh, next).length;
@@ -195,7 +304,7 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
       commitSplit(next, settings);
       if (await persist()) message.value = `已生成 ${count} 个示例表面网格。已进入编辑模式，可多选合并或笔刷精修，再点击 Save 保存确认。`;
       else message.value = '拆分结果已保留在当前草稿中，保存失败，请重试保存。';
-    }, preview2d.value ? '生成 2D 分区方案中…' : '拆分中…');
+    }, !input && preview2d.value ? '生成 2D 分区方案中…' : '拆分中…');
   }
   function restorePrevious() {
     const previous = draft.value?.previousPlan;
@@ -208,8 +317,43 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
     });
     stage.value = 'plan'; selectedGroups.value = []; hidden.value = []; solo.value = null; resetMeshTools();
   }
+  const canOpenJoint = computed(() => !!displayPlan.value && resultEditing.value && !sourceView.value && !curve.active && !locked.value);
+  const connector = useConnectors({
+    mesh: () => displayMesh.value, plan: () => plan.value,
+    demoSites: () => farmerResult.value?.connectorSites,
+    height: () => studio.settings?.height ?? 80,
+    blocked: () => !canOpenJoint.value,
+    commit: next => {
+      const current = doc.value, previous = draft.value;
+      if (!current || !previous?.plan) return;
+      // Connector changes leave the face assignments and part meshes intact.
+      // Share these immutable arrays with history and the viewport.
+      rememberMesh(previous.plan);
+      const result = { plan: next, createdAt: new Date().toISOString(), confirmed: false };
+      const updated = { ...previous, plan: next, result };
+      setDocument({ ...current, drafts: { ...current.drafts, [mode.value]: updated } });
+      stage.value = 'plan';
+      message.value = '';
+    },
+  });
+  const jointActive = computed(() => connector.active);
+  const closeJoint = connector.close;
+  watch(() => studio.content?.id, closeJoint);
+  function beginConnector() {
+    if (!canOpenJoint.value || connector.active) return false;
+    const selected = selectedGroups.value;
+    if (!connector.begin(selected)) {
+      error.value = '没有可连接的相邻部件。';
+      return false;
+    }
+    setMeshTool('select');
+    hidden.value = []; solo.value = null; explosion.value = 0;
+    error.value = '';
+    return true;
+  }
   function selectGroup(id: number, additive = false) {
     if (locked.value || !plan.value?.groups.some(g => g.id === id)) return;
+    if (connector.active) { connector.selectPart(id); return; }
     if (editing.value && plan.value.mask) {
       const pixels = plan.value.mask.labels.flatMap((label, i) => label === id ? [i] : []);
       const selected = new Set(selectedPixels.value);
@@ -387,9 +531,15 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
   }
   // Plan snapshots are immutable after commit; share the large reference mask
   // in history rather than cloning it for every brush stroke.
+  function rememberMesh(previous: SegmentPlan) {
+    meshHistory.value = [...meshHistory.value.slice(-19), previous];
+    meshFuture.value = [];
+  }
   function commitMeshEdit(next: SegmentPlan) {
     if (!draft.value?.plan) return;
-    meshHistory.value = [...meshHistory.value.slice(-19), draft.value.plan]; meshFuture.value = [];
+    // A merge or brush stroke can remove the seam a connector was attached to.
+    if (next.connectors?.length) next = { ...next, connectors: next.connectors.filter(c => next.labels[c.pin] !== next.labels[c.socket]) };
+    rememberMesh(draft.value.plan);
     updatePlan(next); hidden.value = hidden.value.filter(id => next.groups.some(g => g.id === id));
     if (solo.value !== null && !next.groups.some(g => g.id === solo.value)) solo.value = null;
     if (!next.groups.some(g => g.id === brushGroup.value)) brushGroup.value = next.groups[0]!.id;
@@ -405,7 +555,7 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
   function setMeshTool(tool: 'select' | 'brush' | 'picker') {
     if (!resultEditing.value || locked.value) return;
     meshTool.value = tool; selectedGroups.value = [];
-    if (tool !== 'select') { curve.end(); composerOpen.value = false; }
+    if (tool !== 'select') { closeJoint(); curve.end(); composerOpen.value = false; }
     if (!plan.value?.groups.some(g => g.id === brushGroup.value)) brushGroup.value = plan.value!.groups[0]!.id;
     if (tool === 'select') newBrushPart.value = false;
   }
@@ -427,7 +577,7 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
       const current = plan.value, id = newBrushPart.value ? nextGroupId.value : brushGroup.value;
       const next = assignFaces(current, faces, id, newBrushPart.value ? `新部件 ${id + 1}` : undefined);
       if (next === current) return;
-      validatePlan(next, studio.content!.mesh); commitMeshEdit(next);
+      validatePlan(next, displayMesh.value!); commitMeshEdit(next);
       newBrushPart.value = false; brushGroup.value = id; selectedGroups.value = [];
       message.value = '已更新 3D 部件归属，可撤销或 Save。参考图分区尚未同步；切口平整化与封闭仍需算法支持。';
     } catch (e) { error.value = e instanceof Error ? e.message : String(e); }
@@ -438,7 +588,7 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
     if (editing.value || stale.value || !draft.value?.plan) return;
     await task(async () => {
       if (splitBlocked.value) throw new Error(splitBlocked.value);
-      validatePlan(draft.value!.plan!, studio.content!.mesh);
+      validatePlan(draft.value!.plan!, displayMesh.value!);
       if (draft.value!.plan!.mask) validateMask(draft.value!.plan!.mask!, draft.value!.plan!.groups, reference.value?.id);
       if (!pieces.value.length) throw new Error('没有可确认的拆分结果，请点击“开始拆分”生成方案。');
       const previous = draft.value?.result ? copy(draft.value.result) : null;
@@ -450,10 +600,11 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
   }
   function adjust() { beginEdit(); }
   async function resultFile() {
-    if (!confirmed.value || editing.value || !plan.value || !pieces.value.length || !studio.content) throw new Error('请先确认拆分结果。');
+    const mesh = displayMesh.value;
+    if (!confirmed.value || editing.value || !plan.value || !pieces.value.length || !mesh) throw new Error('请先确认拆分结果。');
     const problem = splitProblem(plan.value, reference.value?.id); if (problem) throw new Error(problem);
-    validatePlan(plan.value, studio.content.mesh);
-    const root = extractGroup(studio.content.mesh, pieces.value);
+    validatePlan(plan.value, mesh);
+    const root = extractGroup(mesh, pieces.value);
     try {
       const buffer = await new GLTFExporter().parseAsync(root, { binary: true });
       if (!(buffer instanceof ArrayBuffer)) throw new Error('GLB 生成失败。');
@@ -476,7 +627,7 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
       await studio.navigatePreparation(target);
     });
   }
-  async function sample(white = false) { if (locked.value || editing.value) return; await studio.demo(white ? 'white' : 'textured'); if (!studio.failure) await studio.navigatePreparation('segment'); }
+  async function sample(white = false) { if (locked.value || editing.value) return; await studio.demo(white ? 'white' : 'farmer'); if (!studio.failure) await studio.navigatePreparation('segment'); }
   async function selectModel(id: string) {
     if (locked.value || editing.value || id === studio.project?.id) return;
     await task(async () => {
@@ -512,7 +663,8 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
     } catch (e) { error.value = e instanceof Error ? e.message : String(e); return false; }
   });
   function beginCurve() {
-    if (locked.value || editing.value) return;
+    if (locked.value || editing.value || farmerDemo.value) return;
+    closeJoint();
     meshTool.value = 'select'; selectedGroups.value = []; hidden.value = []; solo.value = null; explosion.value = 0;
     composerOpen.value = false; curve.begin();
   }
@@ -523,21 +675,28 @@ export function useSegmentation(studio: ReturnType<typeof useWorkspace>) {
   }
   function closeComposer() { if (!locked.value) composerOpen.value = false; }
   function setSplitMethod(value: 'custom' | 'auto') { if (!locked.value) splitMethod.value = value; }
-  function setAutomaticDetail(value: 'coarse' | 'standard' | 'fine') { if (!locked.value) { automaticDetail.value = value; autoComplete.value = false; } }
+  function setAutomaticDetail(value: SegmentOptions['detail']) { if (!locked.value) { automaticDetail.value = value; autoComplete.value = false; } }
   function openComposer() {
     if (locked.value || editing.value) return;
     curve.end(); meshTool.value = 'select'; composerOpen.value = true;
   }
   async function autoSplit() {
-    if (locked.value || editing.value || !studio.content) return;
-    const run = ++autoRun, modelId = studio.content.id;
-    curve.end(); autoBusy.value = true; autoComplete.value = false;
-    await new Promise(resolve => setTimeout(resolve, 1200));
-    if (run !== autoRun || studio.content?.id !== modelId) return;
-    autoBusy.value = false; autoComplete.value = true;
+    if (locked.value || editing.value || !doc.value || !studio.content) return;
+    splitMethod.value = 'auto';
+    if (farmerDemo.value) {
+      await split({ mode: 'parts', prompt: doc.value.drafts.parts.options.prompt, autoDetail: automaticDetail.value });
+      return;
+    }
+    const modelId = studio.content.id;
+    curve.end();
+    autoComplete.value = false;
+    await task(async () => {
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      autoComplete.value = studio.content?.id === modelId;
+    }, '拆分中…');
   }
   const ui = { sourceView, overlay, explosion, selectedFaces, selectedPixels, hidden, solo, selectTool, selectAction, radius, targetGroup, newName, confirmPrompt, confirmPreviewRefresh };
   function setUi<K extends keyof typeof ui>(key: K, value: (typeof ui)[K]['value']) { ui[key].value = value; }
-  return reactive({ curve, beginCurve, endCurve, closeComposer, setSplitMethod, setAutomaticDetail, composerOpen, openComposer, splitMethod, automaticDetail, autoBusy, autoComplete, autoSplit, editorTarget, editorNewPart, chooseEditorTarget, prepareEditorPart, paintPixels, hasEditorChanges, setUi, busy, processingLabel, message, error, stage, confirmed, view, sourceView, displayPlan, displayPieces, displayPending, overlay, explosion, selectedGroups, selectedFaces, selectedPixels, selected, hidden, solo, editing, resultEditing, brushGroup, brushColor, meshTool, meshRadius, newBrushPart, canUndo, canRedo, selectTool, selectAction, radius, targetGroup, newName, confirmPrompt, recognize, reference, recoverable, restorePrevious, mode, options, plan, stale, staleReason, supported, colorAvailable, locked, pieces, openPieces, groupCounts, pixelCounts, history, future, preview2d, setPreview2d, previewing2d, editorPrompt, editorStale, setEditorPrompt, refreshPreview, confirmPreviewRefresh, setMode, setOption, split, selectGroup, pick, pickPixels, pickRegion, beginEdit, cancelEdit, applyEdit, assign, undo, redo, rename, merge, setMeshTool, setMeshRadius, chooseBrushGroup, pickBrushGroup, addBrushPart, paintFaces, toggleHidden, toggleSolo, confirmResult, splitBlocked, adjust, exportResult, exportPlan, forward, sample, selectModel, persist });
+  return reactive({ farmerDemo, resetFarmerDemo, displayMesh, demoNormals, demoModelInfo, jointActive, canOpenJoint, closeJoint, connector, beginConnector, curve, beginCurve, endCurve, closeComposer, setSplitMethod, setAutomaticDetail, composerOpen, openComposer, splitMethod, automaticDetail, autoBusy, autoComplete, autoSplit, editorTarget, editorNewPart, chooseEditorTarget, prepareEditorPart, paintPixels, hasEditorChanges, setUi, busy, processingLabel, message, error, stage, confirmed, view, sourceView, displayPlan, displayPieces, displayPending, overlay, explosion, selectedGroups, selectedFaces, selectedPixels, selected, hidden, solo, editing, resultEditing, brushGroup, brushColor, meshTool, meshRadius, newBrushPart, canUndo, canRedo, selectTool, selectAction, radius, targetGroup, newName, confirmPrompt, recognize, reference, recoverable, restorePrevious, mode, options, plan, stale, staleReason, supported, colorAvailable, locked, pieces, openPieces, groupCounts, pixelCounts, history, future, preview2d, setPreview2d, previewing2d, editorPrompt, editorStale, setEditorPrompt, refreshPreview, confirmPreviewRefresh, setMode, setOption, split, selectGroup, pick, pickPixels, pickRegion, beginEdit, cancelEdit, applyEdit, assign, undo, redo, rename, merge, setMeshTool, setMeshRadius, chooseBrushGroup, pickBrushGroup, addBrushPart, paintFaces, toggleHidden, toggleSolo, confirmResult, splitBlocked, adjust, exportResult, exportPlan, forward, sample, selectModel, persist });
 }
 export type SegmentationController = ReturnType<typeof useSegmentation>;

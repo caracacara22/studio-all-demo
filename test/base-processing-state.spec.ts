@@ -23,18 +23,43 @@ vi.mock('~/@base/storage', () => ({ downloadFile: mocks.download }));
 const scopes: ReturnType<typeof effectScope>[] = [];
 beforeEach(() => { vi.clearAllMocks(); mocks.join.mockReset().mockImplementation(async base => ({ positions: base.positions.slice(), indices: base.indices.slice(), faceMaterials: new Uint8Array(base.indices.length / 3), volume: 1 })); mocks.run.mockImplementation(async (mesh, plane) => cutMesh(mesh, plane)); mocks.asset.mockReset(); mocks.custom.mockReset(); });
 afterEach(() => scopes.splice(0).forEach(s => s.stop()));
-function setup() {
+function setup(mode?: 'add' | 'flatten') {
   const geometry = new BoxGeometry(20,20,20), root = new Group(); root.name = 'test';
   const mesh = { positions: new Float32Array(geometry.attributes.position!.array), indices: new Uint32Array(geometry.index!.array) };
   geometry.dispose();
   const content = shallowRef({ id: 'one', root, mesh } as ViewerContent), height = ref(80), active = ref(true);
   const scope = effectScope(); scopes.push(scope);
   const tool = scope.run(() => useBaseProcessing(() => content.value, () => height.value, () => active.value))!;
+  if (mode) tool.setMode(mode);
   return { tool, content, height, active, scope };
 }
 
+it('opens Add Base on entry and keeps its description separate from lettering and geometry', async () => {
+  const { tool, active, content } = setup();
+  expect(tool.mode).toBe('add');
+  expect(tool.basePrompt).toBe('');
+  const mesh = tool.baseMesh;
+  tool.basePrompt = 'A stepped pedestal\nwith a stone rim';
+  expect(tool.baseMesh).toBe(mesh);
+  expect(tool.textAdded).toBe(false);
+  expect(tool.canExport).toBe(false);
+  tool.setMode('flatten');
+  tool.setMode('add');
+  expect(tool.basePrompt).toContain('stone rim');
+  tool.setMode('flatten');
+  active.value = false;
+  await nextTick();
+  active.value = true;
+  await nextTick();
+  expect(tool.mode).toBe('add');
+  expect(tool.basePrompt).toContain('stone rim');
+  content.value = { ...content.value, id: 'replacement' };
+  await nextTick();
+  expect(tool.basePrompt).toBe('');
+});
+
 it('disables viewport editing in Flatten and keeps Add Base translation and Shift snapping', () => {
-  const { tool } = setup(), scene = new Scene(), camera = new PerspectiveCamera();
+  const { tool } = setup('flatten'), scene = new Scene(), camera = new PerspectiveCamera();
   camera.position.set(100, 80, 160); camera.lookAt(0, 40, 0);
   const canvas = Object.assign(new EventTarget(), {
     style: { touchAction: 'auto', cursor: '' },
@@ -205,7 +230,7 @@ it('does not install an imported base after disposal', async () => {
   expect(tool.baseAsset).toBeNull(); expect(mocks.disposeAssets).toHaveBeenCalledOnce(); asset.dispose();
 });
 it('processes a copy and never changes original mesh or size', async () => {
-  const { tool, content } = setup(), original = content.value.mesh.positions.slice();
+  const { tool, content } = setup('flatten'), original = content.value.mesh.positions.slice();
   expect(tool.source!.positions).not.toBe(content.value.mesh.positions);
   expect(tool.source!.indices).not.toBe(content.value.mesh.indices);
   expect(tool.span).toBe(80);
@@ -324,7 +349,7 @@ it('keeps scale and rotation through style changes and resets them for a replace
 });
 
 it('preserves texture assignments and converts baked colors once without changing the workspace', async () => {
-  const { tool, content } = setup(), original = content.value;
+  const { tool, content } = setup('flatten'), original = content.value;
   const uvs = new Float32Array(original.mesh.positions.length / 3 * 2).fill(0.25);
   const colors = new Float32Array(original.mesh.positions.length).fill(128);
   const faceMat = new Uint32Array(original.mesh.indices.length / 3);
@@ -344,14 +369,14 @@ it('preserves texture assignments and converts baked colors once without changin
   expect(colors[0]).toBe(128); expect(uvs[0]).toBe(0.25); expect(materials[0]!.factor[0]).toBe(0.5);
 });
 it('keeps a result across module switches and refreshes size changed elsewhere', async () => {
-  const { tool, active, height } = setup(); await tool.apply(); const result = tool.result;
+  const { tool, active, height } = setup('flatten'); await tool.apply(); const result = tool.result;
   active.value = false; await nextTick(); active.value = true; await nextTick();
   expect(tool.result).toBe(result);
   active.value = false; await nextTick(); height.value = 120; await nextTick(); active.value = true; await nextTick();
   expect(tool.span).toBe(120); expect(tool.result).toBeNull();
 });
 it('ignores asynchronous results after reset or module exit', async () => {
-  const { tool, active } = setup(); const pending: Array<(v: ReturnType<typeof cutMesh>) => void> = [];
+  const { tool, active } = setup('flatten'); const pending: Array<(v: ReturnType<typeof cutMesh>) => void> = [];
   mocks.run.mockImplementation(() => new Promise(resolve => pending.push(resolve)));
   const expected = cutMesh(tool.source!, tool.plane);
   const first = tool.apply(); tool.reset(); pending.shift()!(expected); await first;
@@ -361,7 +386,7 @@ it('ignores asynchronous results after reset or module exit', async () => {
 });
 
 it('shows retained dimensions in millimetres and scales all axes and cut depth together', () => {
-  const { tool, content, height } = setup(), original = content.value.mesh.positions.slice();
+  const { tool, content, height } = setup('flatten'), original = content.value.mesh.positions.slice();
   expect(tool.depthMM).toBe(4); expect(tool.dimensions).toEqual({ width: 80, depth: 80, height: 76 });
   tool.setDepthMM(20); expect(tool.dimensions.height).toBe(60);
   tool.setDimension('height', 120);
@@ -375,7 +400,7 @@ it('shows retained dimensions in millimetres and scales all axes and cut depth t
 });
 
 it('exports uniformly scaled geometry without requiring another cut', async () => {
-  const { tool } = setup(); await tool.apply(); const result = tool.result;
+  const { tool } = setup('flatten'); await tool.apply(); const result = tool.result;
   tool.exportSTL(); expect(tool.unsaved).toBe(false);
   tool.setDimension('height', 152);
   expect(tool.result).toBe(result); expect(tool.canExport).toBe(true); expect(tool.unsaved).toBe(true);
@@ -388,7 +413,7 @@ it('exports uniformly scaled geometry without requiring another cut', async () =
 });
 
 it('handles empty cuts and invalid dimension edits without corrupting scale', () => {
-  const { tool } = setup();
+  const { tool } = setup('flatten');
   for (const size of [NaN, 0, -1, Infinity, 1e20]) tool.setDimension('height', size);
   expect(tool.scale).toBe(1);
   tool.setDepthMM(80); expect(tool.empty).toBe(true); expect(tool.dimensions).toEqual({ width: 0, depth: 0, height: 0 });
@@ -397,7 +422,7 @@ it('handles empty cuts and invalid dimension edits without corrupting scale', ()
 });
 
 it('invalidates an old result when the shared header loads a new model', async () => {
-  const { tool, content } = setup(); await tool.apply();
+  const { tool, content } = setup('flatten'); await tool.apply();
   tool.setDimension('height', 152);
   content.value = { ...content.value, id: 'two' }; await nextTick();
   expect(tool.result).toBeNull(); expect(tool.scale).toBe(1); expect(tool.source!.id).toBe('two');
@@ -405,7 +430,7 @@ it('invalidates an old result when the shared header loads a new model', async (
 
 
 it.each(['x', 'y', 'z'] as const)('keeps the %s plane centered and moves it along its normal with depth', axis => {
-  const { tool } = setup(), center = new Vector3(0, 40, 0);
+  const { tool } = setup('flatten'), center = new Vector3(0, 40, 0);
   tool.setDirection(axis);
   const normal = new Vector3(...tool.normal), planeCenter = new Vector3(...tool.planeCenter);
   expect(tool.pivot).toEqual(center.toArray());
@@ -419,7 +444,7 @@ it.each(['x', 'y', 'z'] as const)('keeps the %s plane centered and moves it alon
 });
 
 it('defaults to Y and switches XYZ without changing cut proportion or retained side', async () => {
-  const { tool, content } = setup();
+  const { tool, content } = setup('flatten');
   expect(tool.direction).toBe('y'); expect(tool.normal).toEqual([0, 1, 0]);
   // Different axis spans ensure direction changes retain the proportion, not the old millimetres.
   const positions = content.value.mesh.positions.map((v, i) => v * (i % 3 === 0 ? 2 : i % 3 === 2 ? 0.5 : 1));
@@ -433,14 +458,14 @@ it('defaults to Y and switches XYZ without changing cut proportion or retained s
 });
 
 it('invalidates a cut only when a different standard direction is selected', async () => {
-  const { tool } = setup(); await tool.apply(); const result = tool.result;
+  const { tool } = setup('flatten'); await tool.apply(); const result = tool.result;
   tool.setDirection('y'); expect(tool.result).toBe(result); expect(tool.view).toBe('result');
   tool.setDirection('x'); expect(tool.result).toBeNull(); expect(tool.view).toBe('preview'); expect(tool.canExport).toBe(false);
   await tool.apply(); expect(tool.failure).toBe(''); expect(tool.result!.stats.boundary).toBe(0);
 });
 
 it.each(['x', 'y', 'z'] as const)('caps and exports a %s cut consistently after flipping and scaling', async axis => {
-  const { tool, content } = setup(); const original = content.value.mesh.positions.slice();
+  const { tool, content } = setup('flatten'); const original = content.value.mesh.positions.slice();
   tool.setDirection(axis);
   const plane = { ...tool.plane }, pivot = [...tool.pivot], planeCenter = [...tool.planeCenter], depth = tool.depthMM, size = { ...tool.dimensions };
   tool.flip = true;
@@ -457,7 +482,7 @@ it.each(['x', 'y', 'z'] as const)('caps and exports a %s cut consistently after 
 });
 
 it('preserves the selected direction through module switches and resets to Y for a replacement model', async () => {
-  const { tool, active, content } = setup(); tool.setDirection('z'); await tool.apply(); const result = tool.result;
+  const { tool, active, content } = setup('flatten'); tool.setDirection('z'); await tool.apply(); const result = tool.result;
   active.value = false; await nextTick(); active.value = true; await nextTick();
   expect(tool.direction).toBe('z'); expect(tool.result).toBe(result);
   tool.setMode('add'); tool.setMode('flatten'); expect(tool.direction).toBe('z');
