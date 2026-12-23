@@ -1,17 +1,24 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, useTemplateRef, watch } from 'vue';
-import { AlwaysStencilFunc, BackSide, Box3, BufferAttribute, BufferGeometry, CanvasTexture, Color, DecrementWrapStencilOp, DirectionalLight, DoubleSide, FrontSide, GridHelper, Group, HemisphereLight, IncrementWrapStencilOp, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, NotEqualStencilFunc, PerspectiveCamera, Plane, PlaneGeometry, ReplaceStencilOp, Scene, SRGBColorSpace, Texture, Vector3, WebGLRenderer, type Material } from 'three';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, useTemplateRef, watch } from 'vue';
+import { AlwaysStencilFunc, BackSide, Box3, BufferAttribute, BufferGeometry, CanvasTexture, Color, DecrementWrapStencilOp, DirectionalLight, DoubleSide, EdgesGeometry, FrontSide, GridHelper, Group, HemisphereLight, IncrementWrapStencilOp, LineBasicMaterial, LineSegments, Mesh, MeshBasicMaterial, MeshPhysicalMaterial, MeshStandardMaterial, NotEqualStencilFunc, PerspectiveCamera, Plane, PlaneGeometry, ReplaceStencilOp, Scene, SRGBColorSpace, Texture, Vector3, WebGLRenderer, type Material } from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { useLocale } from '~/@base/locale';
 import type { MeshData } from '~/@engine/base-processing';
 import type { BaseAppearance, BaseProcessingController } from '../index';
 import { createBaseTranslationControls, type BaseGizmoFeedback } from '../base-translation-controls';
+import { createCutPlaneControls, type CutAxisProjection } from '../cut-plane-controls';
 const props = defineProps<{ tool: BaseProcessingController }>();
 const tool = props.tool;
 const { t } = useLocale();
 const host = useTemplateRef<HTMLDivElement>('host'), error = ref('');
 const gizmoFeedback = ref<BaseGizmoFeedback | null>(null);
-let cleanup = () => {}, fit = () => {};
+const cutAxis = shallowRef<CutAxisProjection | null>(null);
+const cutAxisTransform = computed(() => {
+  if (!cutAxis.value) return;
+  const { handle, direction } = cutAxis.value;
+  return `translate(${handle.x} ${handle.y}) rotate(${Math.atan2(direction.y, direction.x) * 180 / Math.PI})`;
+});
+let cleanup = () => {}, fit = () => {}, editCut = () => {};
 onMounted(() => {
   if (!host.value) return;
   const disposers: Array<() => void> = [];
@@ -48,13 +55,15 @@ onMounted(() => {
     section.renderOrder = 3; section.onAfterRender = () => renderer.clearStencil();
     scene.add(section, sectionGroup);
     const planeGrid = new Mesh(planeGeometry, new MeshBasicMaterial({ color: '#c5b5ff', transparent: true, opacity: 0.25, wireframe: true, depthWrite: false }));
+    const border = new LineSegments(new EdgesGeometry(planeGeometry), new LineBasicMaterial({ color: '#c5b5ff', transparent: true, opacity: 0.7, depthWrite: false }));
     function clearSourceAppearance() {
       sourceMaterials.forEach(material => material.dispose()); sourceMaterials = [];
       sourceTextures.forEach(disposeTexture); sourceTextures = [];
     }
     function disposeTexture(texture: Texture) { texture.dispose(); (texture.image as ImageBitmap).close(); }
     disposers.push(() => { sourceGeneration++; clearSourceAppearance(); planeGeometry.dispose(); [solid, red, capMaterial, sectionBack, sectionFront, sectionMaterial, planeMaterial, planeGrid.material].forEach(m => m.dispose()); });
-    planeMesh.add(planeGrid); scene.add(planeMesh);
+    planeMesh.add(planeGrid, border); scene.add(planeMesh);
+    disposers.push(() => { border.geometry.dispose(); border.material.dispose(); });
     const sourceGroup = new Group(), resultGroup = new Group(), baseGroup = new Group(), textGroup = new Group(); scene.add(sourceGroup, resultGroup, baseGroup, textGroup);
     const baseControls = createBaseTranslationControls(camera, scene, renderer.domElement, baseGroup, tool, dragging => { controls.enabled = !dragging; }, textGroup, value => { gizmoFeedback.value = value; });
     disposers.push(() => baseControls.dispose());
@@ -65,6 +74,18 @@ onMounted(() => {
     const textMaterial = new MeshPhysicalMaterial({ color: tool.textColor, roughness: 0.42, metalness: 0, clearcoat: 0.12, clearcoatRoughness: 0.4 });
     let textGeometry: BufferGeometry | null = null;
     let sourceGeometry: BufferGeometry | null = null, original: Mesh | null = null, removed: Mesh | null = null, floor: GridHelper | null = null, baseGeometry: BufferGeometry | null = null;
+    const cutControls = createCutPlaneControls(camera, renderer.domElement, planeMesh, tool,
+      axis => { cutAxis.value = axis; },
+      dragging => { controls.enabled = !dragging; tool.dragging = dragging; },
+      highlighted => {
+        border.material.color.set(highlighted ? '#ffdb57' : '#c5b5ff');
+        border.material.opacity = highlighted ? 1 : 0.7;
+        planeMaterial.opacity = highlighted ? 0.22 : 0.16;
+      },
+      () => original,
+    );
+    editCut = cutControls.edit;
+    disposers.push(() => cutControls.dispose());
     let baseAssetView: Group | null = null;
     const baseOriginalMaterials = new Map<Mesh, Material | Material[]>();
     let center = new Vector3(), diagonal = 100, frame = 0, previousScale = tool.scale;
@@ -249,7 +270,7 @@ onMounted(() => {
     disposers.push(watch(() => [tool.baseTransform, tool.baseColor, tool.baseAssetOriginal], updateBase));
     disposers.push(watch(() => [tool.textMeshData, tool.textAdded], refreshText, { immediate: true }));
     disposers.push(watch(() => [tool.textTransform, tool.textSelected, tool.textColor, tool.mode, tool.source], updateText));
-    disposers.push(watch(() => [tool.plane, tool.planeCenter, tool.rotation, tool.view, tool.mode], appearance));
+    disposers.push(watch(() => [tool.plane, tool.planeCenter, tool.rotation, tool.view, tool.mode], appearance, { flush: 'sync' }));
     const resize = new ResizeObserver(() => {
       const w = host.value?.clientWidth ?? 0, h = host.value?.clientHeight ?? 0; if (!w || !h) return;
       renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
@@ -260,6 +281,7 @@ onMounted(() => {
       // Do not draw the ground grid in front of the model when inspecting its underside.
       if (floor) floor.visible = camera.position.y >= floor.position.y;
       baseControls.update();
+      cutControls.update();
       renderer.render(scene, camera);
     }
     render();
@@ -270,8 +292,15 @@ onBeforeUnmount(() => cleanup());
 <template>
   <div class="base-view">
     <div ref="host" class="base-canvas" />
+    <svg v-if="cutAxis" class="cut-axis" width="100%" height="100%" aria-hidden="true">
+      <g :transform="cutAxisTransform" fill="currentColor">
+        <line :x1="16 - cutAxis.handleHalfLength" :x2="cutAxis.handleHalfLength - 16" stroke="currentColor" stroke-width="2.25" />
+        <path v-for="sign in [-1, 1]" :key="sign" :transform="`scale(${sign} 1) translate(${cutAxis.handleHalfLength} 0)`" d="M0 0 -18 -8C-23 -10 -23 10 -18 8Z" />
+      </g>
+    </svg>
     <output v-if="gizmoFeedback" class="base-gizmo-feedback" :style="{ left: gizmoFeedback.x + 'px', top: gizmoFeedback.y + 'px' }" :aria-label="gizmoFeedback.kind === 'rotation' ? t('Base Y rotation', '底座 Y 轴旋转') : t('Scale', '缩放')">{{ gizmoFeedback.kind === 'rotation' ? `Y ${gizmoFeedback.value.toFixed(1)}°` : `${gizmoFeedback.value.toFixed(2)}×` }}</output>
     <div class="base-view-top">
+      <button v-if="tool.mode === 'flatten' && tool.view === 'result'" type="button" class="base-fit edit-cut" :disabled="tool.busy" @click="editCut">{{ t('Edit cut', '编辑切面') }}</button>
       <button class="base-fit" :disabled="!tool.source" @click="fit">{{ t('Reset view', '重置视角') }}</button>
     </div>
     <div v-if="!tool.source" class="base-empty">{{ t('Import a model from the top bar to begin', '从顶部导入模型开始处理') }}</div>
@@ -281,4 +310,7 @@ onBeforeUnmount(() => cleanup());
 <style scoped>
 .base-view,.base-canvas{position:absolute;inset:0}.base-view{background:radial-gradient(ellipse at 50% 42%,#34353c 0,#202127 45%,#14151a 85%);border-radius:20px;overflow:hidden}.base-canvas :deep(canvas){display:block;width:100%;height:100%}.base-view-top{position:absolute;top:18px;left:20px;right:20px;display:flex;justify-content:flex-end;gap:12px;pointer-events:none}.base-mode-label{padding:9px 13px;border:1px solid #ffffff12;border-radius:10px;background:#15161cbb;color:#f8df70;font-size:12px;backdrop-filter:blur(12px)}.base-fit{pointer-events:auto;border:1px solid #ffffff18;border-radius:9px;background:#17181caa;padding:6px 12px;font-size:11px;color:#bfc1ce}.base-empty{position:absolute;inset:50% 0 auto;text-align:center;color:#8b90a2;font-size:14px;pointer-events:none}.base-view-error{position:absolute;bottom:80px;left:24px;color:#f0a6a0;font-size:12px}@media(max-width:1000px){.base-fit{display:none}}
 .base-gizmo-feedback{position:absolute;pointer-events:none;padding:6px 10px;border:1px solid #ffdb5755;border-radius:7px;background:#202126ed;color:#ffdb57;font-size:12px;font-variant-numeric:tabular-nums;box-shadow:0 3px 12px #0004}
+.cut-axis { position:absolute; inset:0; pointer-events:none; color:#fff000; }
+.cut-axis g { filter:drop-shadow(0 1px 1px #0005); }
+.base-fit.edit-cut { display:block; color:#ffdb57; }
 </style>

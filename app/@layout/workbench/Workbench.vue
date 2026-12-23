@@ -20,7 +20,7 @@ import WorkspaceAssets from './WorkspaceAssets.vue';
 import WorkspaceViewTools from './WorkspaceViewTools.vue';
 import WorkbenchMorePanel from './WorkbenchMorePanel.vue';
 import WorkbenchToolIcon from './WorkbenchToolIcon.vue';
-import { defaultTools, insertAt, readTools, slotHeight, storageKey, tools, type ToolId } from './tool-library';
+import { defaultTools, insertAt, readTools, sameToolOrder, slotHeight, storageKey, tools, type ToolId } from './tool-library';
 import { useToolDrag } from './use-tool-drag';
 import AddPlanFilament from '~/@feature/materials/view/AddPlanFilament.vue';
 const { tr } = useLocale();
@@ -108,7 +108,7 @@ const readyTools = computed<Partial<Record<ToolId, boolean>>>(() => {
 });
 
 function saveTools(next: ToolId[]) {
-  if (next.length === toolOrder.value.length && next.every((id, i) => id === toolOrder.value[i])) return;
+  if (sameToolOrder(next, toolOrder.value)) return;
   toolOrder.value = next;
   try { localStorage.setItem(storageKey, JSON.stringify(next)); } catch { /* Keep the live configuration when storage is unavailable. */ }
 }
@@ -476,7 +476,7 @@ onBeforeUnmount(() => {
         <WorkbenchMorePanel
           v-if="moreOpen" ref="morePanel" :order="toolOrder" :dragging="dragging"
           :drag-source="drag?.origin === 'library' && dragging ? drag.id : null"
-          @add="addTool" @drag-start="startLibraryDrag"
+          @add="addTool" @drag-start="startLibraryDrag" @apply-preset="saveTools"
         />
         <BasePanel v-if="baseActive" v-show="!moreOpen" :tool="base" />
         <SegmentPanel v-else-if="inSegment" v-show="!moreOpen" :seg="segmentation" />

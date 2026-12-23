@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { defaultTools, insertAt, insertionIndex, library, readTools, slotHeight, storageKey } from '../app/@layout/workbench/tool-library';
+import { defaultTools, insertAt, insertionIndex, library, matchToolPreset, readTools, slotHeight, storageKey, toolPresets } from '../app/@layout/workbench/tool-library';
 
 const first = library[0]!, second = library[1]!, third = library[2]!;
 
@@ -30,6 +30,24 @@ describe('saved workbench shortcuts', () => {
 
   it('preserves an intentionally empty rail', () => {
     expect(readStored('[]')).toEqual([]);
+    expect(matchToolPreset(readStored('[]'))).toBeUndefined();
+  });
+
+  it('starts on General and recognizes each saved preset by its complete order', () => {
+    expect(matchToolPreset(readStored(null))?.id).toBe('general');
+    expect(toolPresets).toHaveLength(3);
+    for (const preset of toolPresets) {
+      expect(matchToolPreset(readStored(JSON.stringify(preset.tools)))).toBe(preset);
+    }
+  });
+
+  it('treats additions, removals and reordering as custom until the exact layout is restored', () => {
+    const extended = [...defaultTools, 'render' as const];
+    expect(matchToolPreset(readStored(JSON.stringify(extended)))).toBeUndefined();
+    expect(matchToolPreset(defaultTools.slice(1))).toBeUndefined();
+    const moved = insertAt(defaultTools, 'image', 2);
+    expect(matchToolPreset(moved)).toBeUndefined();
+    expect(matchToolPreset(insertAt(moved, 'image', 0))?.id).toBe('general');
   });
 
   it('keeps the first occurrence of valid IDs in saved order', () => {

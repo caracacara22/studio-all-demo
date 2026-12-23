@@ -17,10 +17,23 @@ export const tools = {
 
 export type ToolId = keyof typeof tools;
 export const library = Object.keys(tools) as ToolId[];
-export const defaultTools: ToolId[] = ['image', 'model', 'segment', 'joint', 'base', 'print'];
-export const generalPresetTools: ToolId[] = ['image', 'segment', 'joint', 'base', 'multicolor'];
+export const toolPresets = [
+  { id: 'general', name: 'General', tools: ['image', 'model', 'segment', 'joint', 'base', 'print'] },
+  { id: 'printing', name: '3D Printing', tools: ['segment', 'joint', 'base', 'print'] },
+  { id: 'game', name: 'Game', tools: ['image', 'model', 'retopo', 'uv', 'texture', 'rig', 'animation'] },
+] as const satisfies readonly { id: string; name: string; tools: readonly ToolId[] }[];
+export const defaultTools: ToolId[] = [...toolPresets[0].tools];
 export const storageKey = 'tripo-workbench-tools-v1';
 export const slotHeight = 74;
+
+export function sameToolOrder(a: readonly ToolId[], b: readonly ToolId[]) {
+  return a.length === b.length && a.every((id, i) => id === b[i]);
+}
+
+// Derive the selection from committed shortcuts, including layouts saved before presets.
+export function matchToolPreset(order: readonly ToolId[]) {
+  return toolPresets.find(preset => sameToolOrder(order, preset.tools));
+}
 
 export function readTools(): ToolId[] {
   try {

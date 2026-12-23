@@ -1,10 +1,10 @@
 import { computed, nextTick, onScopeDispose, reactive, ref, shallowRef, watch } from 'vue';
 import { buildBaseMesh, CutClient, CancelledCutError, clippedBounds, cutSTL, projectionRange, type BaseShape, type CutPlane, type CutResult, type MeshData, type Point3 } from '~/@engine/base-processing';
-import { Color, MathUtils, Matrix4, Quaternion, Ray, Vector3 } from 'three';
+import { Box3, Color, MathUtils, Matrix4, Quaternion, Ray, Vector3 } from 'three';
 import type { ViewerContent } from '~/@engine/viewer';
 import type { PrintMeshInput } from '~/@engine/multicolor';
 import { downloadFile } from '~/@base/storage';
-import { baseAssetPresets, createBaseAssetLibrary, isAssetBaseShape, resizeBaseAsset, type BaseAsset } from './base-assets';
+import { baseAssetPresets, createBaseAssetLibrary, isAssetBaseShape, resizeBaseAsset, type AssetBaseShape, type BaseAsset } from './base-assets';
 import { loadCustomBase } from './custom-base';
 import { baseSurfaceHeight, buildTextMesh, textFonts, type TextFont } from './text-geometry';
 import { conformTextToBase, subdivideText, textBaseSurface, textSurfaceOrientation, type TextSurfaceHit } from './text-surface';
@@ -35,6 +35,9 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   const mode = ref<'flatten' | 'add'>('add');
   const basePrompt = ref('');
   const baseShape = ref<BaseShape>('round'), baseWidth = ref(36), baseDepth = ref(36), baseHeight = ref(8), baseAdded = ref(false);
+  const lastPresetBase = ref<Exclude<BaseShape, 'custom'>>('round');
+  const generatedBase = shallowRef<{ shape: AssetBaseShape; number: number; asset: BaseAsset } | null>(null);
+  const generatedBaseActive = ref(false), baseGenerating = ref(false), baseGenerationFailed = ref(false);
   const baseScale = ref(1), baseRotationY = ref(0);
   const baseAsset = shallowRef<BaseAsset | null>(null), baseAssetLoading = ref(false), baseAssetError = ref(''), baseAssetOriginal = ref(false);
   const baseAssets = createBaseAssetLibrary();
@@ -79,19 +82,26 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   const baseSignature = computed(() => JSON.stringify([source.value?.id, baseShape.value, baseWidth.value, baseDepth.value, baseHeight.value, baseScale.value, baseRotationY.value, baseOffset.value, baseColor.value, baseAssetOriginal.value, scale.value, textAdded.value, textContent.value, textFont.value, textScale.value, textColor.value, textPosition.value, textOrientation.value.toArray(), textSurfaceAttached.value]));
   const exportedBase = ref('');
   const client = new CutClient(); let revision = 0, currentSize = NaN;
-  const range = computed(() => source.value ? projectionRange(source.value.positions, normal.value) : [0, 0]);
-  const localSpan = computed(() => Math.max(0, range.value[1]! - range.value[0]!));
-  const span = computed(() => localSpan.value * scale.value);
-  const offset = computed(() => range.value[0]! + localSpan.value * depthRatio.value);
+  // Only vertices used by triangles define the travel limits. Cache all three
+  // axes per source so plane movement and direction changes need no mesh scan.
+  const cutBounds = computed(() => {
+    const box = new Box3(), mesh = source.value;
+    if (!mesh) return box;
+    const vertex = new Vector3();
+    for (let i = 0; i < mesh.indices.length; i++) {
+      box.expandByPoint(vertex.fromArray(mesh.positions, mesh.indices[i]! * 3));
+    }
+    return box;
+  });
+  const range = computed(() => {
+    const box = cutBounds.value, axis = direction.value;
+    return box.isEmpty() ? { min: 0, max: 0 } : { min: box.min[axis], max: box.max[axis] };
+  });
+  const span = computed(() => (range.value.max - range.value.min) * scale.value);
+  const offset = computed(() => MathUtils.lerp(range.value.min, range.value.max, depthRatio.value));
   const depthMM = computed(() => span.value * depthRatio.value);
   const depthMin = 0, depthMax = span;
-  const modelCenter = computed<Point3>(() => {
-    if (!source.value) return [0, 0, 0];
-    return ([[1, 0, 0], [0, 1, 0], [0, 0, 1]] as Point3[]).map(axis => {
-      const [min, max] = projectionRange(source.value!.positions, axis);
-      return (min + max) / 2;
-    }) as Point3;
-  });
+  const modelCenter = computed<Point3>(() => cutBounds.value.getCenter(new Vector3()).toArray());
   const planeCenter = computed<Point3>(() => {
     const displacement = offset.value - normal.value.reduce((sum, n, i) => sum + n * modelCenter.value[i]!, 0);
     return modelCenter.value.map((v, i) => (v + normal.value[i]! * displacement) * scale.value) as Point3;
@@ -107,7 +117,8 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
     const s = bounds.value?.size ?? [0, 0, 0];
     return { width: s[0]! * scale.value, depth: s[2]! * scale.value, height: s[1]! * scale.value };
   });
-  const empty = computed(() => !bounds.value || bounds.value.empty);
+  // A triangle survives iff an indexed vertex lies strictly on the retained side.
+  const empty = computed(() => flip.value ? offset.value <= range.value.min : offset.value >= range.value.max);
   const issues = computed(() => result.value ? result.value.stats.boundary + result.value.stats.nonManifold + result.value.stats.winding + result.value.stats.degenerate + result.value.stats.duplicates : 0);
   const baseMesh = computed(() => {
     if (!source.value) return null;
@@ -123,6 +134,9 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   watch([direction, depthRatio, flip], invalidate, { flush: 'sync' });
   function reset() {
     basePrompt.value = '';
+    cancelGeneration();
+    if (generatedBaseActive.value) void setBaseShape(lastPresetBase.value);
+    generatedBase.value = null;
     joinedBaseText.value = null; textAdded.value = false; textAnchor = null; textSurfaceDragging = false; textSurfaceHeld.value = false;
     if (customBaseLoading.value) { baseAssetRequest++; customBaseLoading.value = false; }
     customBaseError.value = '';
@@ -135,6 +149,7 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
   }
   function setMode(next: 'flatten' | 'add') {
     if (busy.value || next === mode.value) return;
+    cancelGeneration();
     endTextSurfaceDrag();
     mode.value = next; joinedBaseText.value = null; baseAdded.value = false; failure.value = '';
     baseSelected.value = next === 'add';
@@ -169,12 +184,51 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
     baseWidth.value = width * factor; baseDepth.value = depth * factor; baseHeight.value = height * factor;
   }
   function setBaseShape(next: BaseShape) {
-    if (next === baseShape.value || (next === 'custom' && !customBase.value)) return;
+    cancelGeneration();
+    if ((next === baseShape.value && !generatedBaseActive.value) || (next === 'custom' && !customBase.value)) return;
+    generatedBaseActive.value = false;
+    if (next !== 'custom') lastPresetBase.value = next;
     baseShape.value = next; baseAssetOriginal.value = next === 'custom' || isAssetBaseShape(next);
     fitBaseAssetProportions(); invalidateBase(); return loadBaseAsset(next);
   }
+  function cancelGeneration() {
+    if (baseGenerating.value) baseAssetRequest++;
+    baseGenerating.value = false; baseGenerationFailed.value = false;
+  }
+  function selectGeneratedBase() {
+    const result = generatedBase.value;
+    if (!result || !source.value || busy.value || mode.value !== 'add') return;
+    cancelGeneration();
+    if (generatedBaseActive.value) return;
+    baseAssetRequest++;
+    customBaseLoading.value = false; customBaseError.value = '';
+    baseAssetLoading.value = false; baseAssetError.value = '';
+    generatedBaseActive.value = true;
+    baseShape.value = result.shape; baseAsset.value = result.asset; baseAssetOriginal.value = true;
+    fitBaseAssetProportions(); invalidateBase();
+  }
+  async function generateBase() {
+    if (mode.value !== 'add' || !active() || !source.value || busy.value || baseGenerating.value || baseAssetLoading.value || customBaseLoading.value) return;
+    const request = ++baseAssetRequest;
+    // Local demo only. The preset library owns the meshes, including the most recent result.
+    const shape = /cloud|云/i.test(basePrompt.value) ? 'white-cloud' : 'black-disc';
+    baseGenerating.value = true; baseGenerationFailed.value = false;
+    try {
+      const [asset] = await Promise.all([baseAssets.get(shape), new Promise(resolve => setTimeout(resolve, 850))]);
+      if (request !== baseAssetRequest || !source.value) return;
+      generatedBase.value = { shape, number: (generatedBase.value?.number ?? 0) + 1, asset };
+      baseGenerating.value = false;
+      generatedBaseActive.value = false;
+      selectGeneratedBase();
+    } catch {
+      if (request === baseAssetRequest) baseGenerationFailed.value = true;
+    } finally {
+      if (request === baseAssetRequest) baseGenerating.value = false;
+    }
+  }
   async function importCustomBase(files: File[]) {
     if (!source.value || busy.value || baseAssetLoading.value || !files.length) return;
+    cancelGeneration();
     const request = ++baseAssetRequest;
     customBaseLoading.value = true; customBaseError.value = ''; baseAssetLoading.value = false;
     try {
@@ -184,6 +238,7 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
       ownedCustomBases.add(asset); customBase.value = asset;
       const modelFile = files.find(file => /\.(glb|fbx|obj|stl)$/i.test(file.name)) ?? files[0]!;
       customBaseName.value = modelFile.name; customBaseSize.value = modelFile.size;
+      generatedBaseActive.value = false;
       baseAsset.value = asset; baseShape.value = 'custom'; baseAssetOriginal.value = true;
       baseAssetError.value = ''; exportedBase.value = ''; fitBaseAssetProportions(); invalidateBase();
       // Let the viewport detach the previous clone before freeing its resources.
@@ -192,7 +247,7 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
       if (request === baseAssetRequest) customBaseError.value = error instanceof Error ? error.message : String(error);
     } finally { if (request === baseAssetRequest) customBaseLoading.value = false; }
   }
-  function retryBaseAsset() { return loadBaseAsset(baseShape.value); }
+  function retryBaseAsset() { cancelGeneration(); return loadBaseAsset(baseShape.value); }
   function restoreBaseAppearance() {
     if (!baseIsAsset.value || baseAssetOriginal.value) return;
     baseAssetOriginal.value = true; invalidateBase();
@@ -388,7 +443,7 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
     if (selected) textSelected.value = false;
   }
   async function addBase() {
-    if (!baseReady.value || !textReady.value || busy.value) return;
+    if (!baseReady.value || !textReady.value || busy.value || baseGenerating.value) return;
     failure.value = ''; joinedBaseText.value = null;
     if (textAdded.value && textSnapped.value && textMeshData.value && baseMesh.value) {
       const ticket = ++revision, signature = baseSignature.value;
@@ -468,6 +523,7 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
       setMode('add');
       return;
     }
+    cancelGeneration();
     dragging.value = false; baseSelected.value = false; textSelected.value = false; cancel();
   });
   async function apply() {
@@ -513,6 +569,8 @@ export function useBaseProcessing(content: () => ViewerContent | null, height: (
     exportedResult.value = result.value; exportedScale.value = scale.value;
   }
   onScopeDispose(() => { cancel(); baseAssetRequest++; baseAssets.dispose(); ownedCustomBases.forEach(asset => asset.dispose()); ownedCustomBases.clear(); });
-  return reactive({ source, result, direction, normal, rotation, pivot, planeCenter, dragging, depthMin, depthMax, depthMM, flip, scale, view, busy, failure, span, plane, dimensions, empty, issues, canExport, unsaved, mode, basePrompt, customBase, customBaseName, customBaseSize, customBaseLoading, customBaseError, importCustomBase, baseShape, baseWidth, baseDepth, baseHeight, baseScale, baseRotationY, baseTransform, baseBottom, baseAdded, baseMesh, baseReady, baseAsset, baseIsAsset, baseAssetOriginal, baseAssetLoading, baseAssetError, retryBaseAsset, restoreBaseAppearance, basePosition, basePivot, baseColor, baseSelected, setBasePosition, setBaseWorldCenter, setBaseColor, selectBase, setMode, setBaseShape, setBaseDimension, setBaseScale, setBaseRotationY, addBase, setDirection, setDepthMM, setDimension, apply, reset, cancel, exportSTL, joinedBaseText, textContent, textAdded, textSelected, textFont, textScale, textColor, textPosition, textPivot, textWorldScale, textWorldHeight, textSnapped, textMetrics, textMeshData, textTransform, textOrientation, textContact, textSurfaceAttached, textCurved, textSurfaceHint, textSurfaceHeld, retainTextSurface, beginTextSurfaceDrag, endTextSurfaceDrag, setTextSurfaceFromRay, textReady, textError, setTextContent, setTextFont, setTextColor, setTextScale, setTextPosition, setTextWorldPosition, addText, removeText, selectText });
+  return reactive({ source, result, direction, normal, rotation, pivot, planeCenter, dragging, depthMin, depthMax, depthMM, flip, scale, view, busy, failure, span, plane, dimensions, empty, issues, canExport, unsaved, mode,
+    basePrompt, lastPresetBase, generatedBase, generatedBaseActive, baseGenerating, baseGenerationFailed, generateBase, selectGeneratedBase,
+    customBase, customBaseName, customBaseSize, customBaseLoading, customBaseError, importCustomBase, baseShape, baseWidth, baseDepth, baseHeight, baseScale, baseRotationY, baseTransform, baseBottom, baseAdded, baseMesh, baseReady, baseAsset, baseIsAsset, baseAssetOriginal, baseAssetLoading, baseAssetError, retryBaseAsset, restoreBaseAppearance, basePosition, basePivot, baseColor, baseSelected, setBasePosition, setBaseWorldCenter, setBaseColor, selectBase, setMode, setBaseShape, setBaseDimension, setBaseScale, setBaseRotationY, addBase, setDirection, setDepthMM, setDimension, apply, reset, cancel, exportSTL, joinedBaseText, textContent, textAdded, textSelected, textFont, textScale, textColor, textPosition, textPivot, textWorldScale, textWorldHeight, textSnapped, textMetrics, textMeshData, textTransform, textOrientation, textContact, textSurfaceAttached, textCurved, textSurfaceHint, textSurfaceHeld, retainTextSurface, beginTextSurfaceDrag, endTextSurfaceDrag, setTextSurfaceFromRay, textReady, textError, setTextContent, setTextFont, setTextColor, setTextScale, setTextPosition, setTextWorldPosition, addText, removeText, selectText });
 }
 export type BaseProcessingController = ReturnType<typeof useBaseProcessing>;

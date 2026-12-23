@@ -1,13 +1,15 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { effectScope, nextTick, ref, shallowRef } from 'vue';
-import { BoxGeometry, BufferAttribute, BufferGeometry, Color, Group, Object3D, PerspectiveCamera, Quaternion, Scene, Vector3 } from 'three';
+import { BoxGeometry, BufferAttribute, BufferGeometry, Color, DoubleSide, EdgesGeometry, Group, LineSegments, MeshBasicMaterial, Object3D, PerspectiveCamera, PlaneGeometry, Quaternion, Scene, Vector2, Vector3 } from 'three';
 import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { buildTextMesh } from '../app/@feature/base-processing/text-geometry';
 import { cutMesh } from '../app/@engine/base-processing/geometry';
+import { clippedBounds } from '../app/@engine/base-processing/bounds';
 import type { ViewerContent } from '../app/@engine/viewer';
 import { useBaseProcessing } from '../app/@feature/base-processing';
 import { prepareBaseAsset } from '../app/@feature/base-processing/base-assets';
 import { createBaseTranslationControls } from '../app/@feature/base-processing/base-translation-controls';
+import { createCutPlaneControls, type CutAxisProjection } from '../app/@feature/base-processing/cut-plane-controls';
 import { Mesh, MeshStandardMaterial } from 'three';
 
 const mocks = vi.hoisted(() => ({ run: vi.fn(), cancel: vi.fn(), join: vi.fn(), cancelJoin: vi.fn(), download: vi.fn(), asset: vi.fn(), disposeAssets: vi.fn(), custom: vi.fn() }));
@@ -58,7 +60,7 @@ it('opens Add Base on entry and keeps its description separate from lettering an
   expect(tool.basePrompt).toBe('');
 });
 
-it('disables viewport editing in Flatten and keeps Add Base translation and Shift snapping', () => {
+it('disables the base gizmo in Flatten and keeps Add Base translation and Shift snapping', () => {
   const { tool } = setup('flatten'), scene = new Scene(), camera = new PerspectiveCamera();
   camera.position.set(100, 80, 160); camera.lookAt(0, 40, 0);
   const canvas = Object.assign(new EventTarget(), {
@@ -169,6 +171,100 @@ it('keeps the current base on upload failure and disposes an upload superseded b
     if (disposeScope) scope.stop(); else await tool.setBaseShape('square');
     resolve(asset); await pending; expect(disposed).toHaveBeenCalledOnce(); expect(tool.customBase).toBeNull();
   }
+});
+
+it('keeps preset and uploaded base available independently when reopening Add Base', async () => {
+  const asset = prepareBaseAsset(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+  mocks.custom.mockResolvedValue(asset);
+  const { tool, active } = setup();
+  await tool.setBaseShape('square');
+  await tool.importCustomBase([new File(['fixture'], 'base.glb')]);
+  active.value = false; await nextTick();
+  active.value = true; await nextTick();
+  expect(tool.baseShape).toBe('custom');
+  expect(tool.lastPresetBase).toBe('square');
+  await tool.setBaseShape(tool.lastPresetBase);
+  expect(tool.baseShape).toBe('square');
+  await tool.setBaseShape('custom');
+  expect(tool.baseAsset).toBe(asset);
+  expect(tool.lastPresetBase).toBe('square');
+});
+
+it('switches between the latest generated result, a matching preset and an upload without losing any of them', async () => {
+  vi.useFakeTimers();
+  try {
+    const { tool, active, content } = setup();
+    const disc = prepareBaseAsset(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    const cloud = prepareBaseAsset(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    const upload = prepareBaseAsset(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    mocks.asset.mockImplementation(async shape => shape === 'white-cloud' ? cloud : disc);
+    mocks.custom.mockResolvedValue(upload);
+    await tool.setBaseShape('square');
+    await tool.importCustomBase([new File(['fixture'], 'test.glb')]);
+    const generating = tool.generateBase();
+    expect(tool.baseGenerating).toBe(true);
+    await tool.generateBase();
+    expect(mocks.asset).toHaveBeenCalledTimes(1);
+    await tool.addBase();
+    expect(tool.baseAdded).toBe(false);
+    await vi.runAllTimersAsync(); await generating;
+    expect(tool.generatedBaseActive).toBe(true);
+    expect(tool.baseAsset).toBe(disc);
+    expect(tool.lastPresetBase).toBe('square');
+    await tool.setBaseShape('black-disc');
+    expect(tool.generatedBaseActive).toBe(false);
+    tool.selectGeneratedBase();
+    expect(tool.generatedBaseActive).toBe(true);
+    tool.basePrompt = 'A cloud';
+    const regenerate = tool.generateBase();
+    await vi.runAllTimersAsync(); await regenerate;
+    expect(tool.generatedBase?.number).toBe(2);
+    expect(tool.baseAsset).toBe(cloud);
+    await tool.setBaseShape('custom');
+    expect(tool.baseAsset).toBe(upload);
+    expect(tool.generatedBaseActive).toBe(false);
+    tool.setMode('flatten'); tool.setMode('add');
+    active.value = false; await nextTick(); active.value = true; await nextTick();
+    tool.selectGeneratedBase();
+    expect(tool.baseAsset).toBe(cloud);
+    expect(tool.lastPresetBase).toBe('black-disc');
+    await tool.addBase(); expect(tool.canExport).toBe(true);
+    content.value = { ...content.value, id: 'replacement' }; await nextTick();
+    expect(tool.generatedBase).toBeNull();
+    expect(tool.generatedBaseActive).toBe(false);
+    expect(tool.baseShape).toBe('black-disc');
+    disc.dispose(); cloud.dispose();
+  } finally { vi.useRealTimers(); }
+});
+
+it('keeps the last result on failure and ignores generation superseded by a different selection or model', async () => {
+  vi.useFakeTimers();
+  try {
+    const { tool, content } = setup();
+    const disc = prepareBaseAsset(new Mesh(new BoxGeometry(), new MeshStandardMaterial()));
+    mocks.asset.mockResolvedValue(disc);
+    const initial = tool.generateBase();
+    await vi.runAllTimersAsync(); await initial;
+    const result = tool.generatedBase;
+    mocks.asset.mockRejectedValueOnce(new Error('offline'));
+    await tool.generateBase();
+    expect(tool.baseGenerationFailed).toBe(true);
+    expect(tool.generatedBase).toBe(result);
+    expect(tool.baseAsset).toBe(disc);
+    const pending = tool.generateBase();
+    await tool.setBaseShape('square');
+    expect(tool.baseGenerating).toBe(false);
+    await vi.runAllTimersAsync(); await pending;
+    expect(tool.generatedBase).toBe(result);
+    expect(tool.baseShape).toBe('square');
+    const stale = tool.generateBase();
+    content.value = { ...content.value, id: 'replacement' }; await nextTick();
+    await vi.runAllTimersAsync(); await stale;
+    expect(tool.generatedBase).toBeNull();
+    expect(tool.baseShape).toBe('square');
+    expect(tool.baseGenerating).toBe(false);
+    disc.dispose();
+  } finally { vi.useRealTimers(); }
 });
 
 it('places an imported base below the model, preserves aspect and exports its resized, translated geometry', async () => {
@@ -421,6 +517,42 @@ it('handles empty cuts and invalid dimension edits without corrupting scale', ()
   tool.flip = true; expect(tool.empty).toBe(false); expect(tool.dimensions.height).toBe(80);
 });
 
+it('uses only referenced vertices for plane travel and checks both retained sides at the limits', async () => {
+  const { tool, content } = setup('flatten');
+  const positions = new Float32Array([0, 0, 0, 20, 0, 20, 0, 20, 20, 40, 20, -40]);
+  const indices = new Uint32Array([0, 1, 2]);
+  content.value = { ...content.value, id: 'unused-vertex', mesh: { ...content.value.mesh, positions, indices } };
+  await nextTick();
+  expect(tool.pivot).toEqual([-40, 40, 80]);
+  for (const axis of ['x', 'y', 'z'] as const) {
+    tool.setDirection(axis);
+    expect(tool.span).toBe(80);
+    tool.setDepthMM(40);
+    expect(tool.planeCenter).toEqual(tool.pivot);
+    for (const depth of [-1, 0, 1, 40, 79, 80, 81]) {
+      tool.setDepthMM(depth);
+      for (const flip of [true, false]) {
+        tool.flip = flip;
+        expect(tool.empty).toBe(clippedBounds(tool.source!, tool.plane).empty);
+      }
+    }
+  }
+});
+
+it('has no travel or retained volume for a coplanar surface or an empty index buffer', async () => {
+  const { tool, content } = setup('flatten');
+  const positions = new Float32Array([0, 2, 0, 20, 2, 0, 0, 2, 20]);
+  for (const indices of [new Uint32Array([0, 1, 2]), new Uint32Array()]) {
+    content.value = { ...content.value, id: String(indices.length), mesh: { ...content.value.mesh, positions, indices } };
+    await nextTick();
+    expect(tool.span).toBe(0);
+    expect(tool.planeCenter.every(Number.isFinite)).toBe(true);
+    expect(tool.empty).toBe(true);
+    tool.flip = true;
+    expect(tool.empty).toBe(true);
+  }
+});
+
 it('invalidates an old result when the shared header loads a new model', async () => {
   const { tool, content } = setup('flatten'); await tool.apply();
   tool.setDimension('height', 152);
@@ -488,6 +620,122 @@ it('preserves the selected direction through module switches and resets to Y for
   tool.setMode('add'); tool.setMode('flatten'); expect(tool.direction).toBe('z');
   content.value = { ...content.value, id: 'replacement' }; await nextTick();
   expect(tool.direction).toBe('y'); expect(tool.depthMM).toBe(4); expect(tool.pivot).toEqual([0,40,0]);
+});
+
+function cutGizmo() {
+  const { tool } = setup('flatten');
+  const camera = new PerspectiveCamera(35, 800 / 600, 0.1, 10000);
+  camera.position.set(105, 120, 230); camera.lookAt(...tool.pivot); camera.updateMatrixWorld();
+  const plane = new Mesh(new PlaneGeometry(140, 140).rotateX(-Math.PI / 2), new MeshBasicMaterial({ side: DoubleSide }));
+  const border = new LineSegments(new EdgesGeometry(plane.geometry));
+  plane.add(border);
+  const model = new Mesh(new BoxGeometry(80, 80, 80), new MeshBasicMaterial());
+  model.position.set(...tool.pivot);
+  const captured = new Set<number>();
+  const canvas = Object.assign(new EventTarget(), {
+    style: { cursor: '' },
+    getBoundingClientRect: () => ({ left: 310, top: 72, width: 800, height: 600 }),
+    hasPointerCapture: (id: number) => captured.has(id), setPointerCapture: (id: number) => captured.add(id), releasePointerCapture: (id: number) => captured.delete(id),
+  }) as unknown as HTMLCanvasElement;
+  const events = new EventTarget(); vi.stubGlobal('window', events);
+  let axis: CutAxisProjection | null = null;
+  const controls = createCutPlaneControls(camera, canvas, plane, tool, value => { axis = value; }, value => { tool.dragging = value; }, () => {}, () => model);
+  const project = (point: Vector3) => {
+    const p = point.clone().project(camera);
+    return new Vector2((p.x + 1) * 400, (1 - p.y) * 300);
+  };
+  const send = (type: string, p: Vector2, pointerId = 1) => {
+    plane.quaternion.fromArray(tool.rotation); plane.position.set(...tool.planeCenter);
+    const event = Object.assign(new Event(type, { cancelable: true }), { button: 0, pointerId, isPrimary: true, clientX: p.x + 310, clientY: p.y + 72 });
+    canvas.dispatchEvent(event); controls.update(); return event;
+  };
+  const escape = () => { events.dispatchEvent(Object.assign(new Event('keydown'), { key: 'Escape' })); controls.update(); };
+  const dispose = () => {
+    controls.dispose(); vi.unstubAllGlobals();
+    border.geometry.dispose(); border.material.dispose();
+    for (const mesh of [plane, model]) { mesh.material.dispose(); mesh.geometry.dispose(); }
+  };
+  return { tool, camera, controls, captured, send, project, escape, dispose, axis: () => axis };
+}
+
+it('allows grabbing a cut viewed edge-on without taking over nearby orbit gestures', () => {
+  const v = cutGizmo();
+  try {
+    v.camera.position.set(0, v.tool.depthMM, 250);
+    v.camera.lookAt(0, v.tool.depthMM, 0); v.camera.updateMatrixWorld();
+    const edge = v.project(new Vector3(55, v.tool.depthMM, 70));
+    const outside = edge.clone().add(new Vector2(0, 15));
+    expect(v.send('pointerdown', outside).defaultPrevented).toBe(false);
+    v.send('pointerup', outside);
+    const close = edge.clone().add(new Vector2(0, 3));
+    expect(v.send('pointerdown', close).defaultPrevented).toBe(true);
+    v.send('pointerup', close.clone().add(new Vector2(0, -50)));
+    expect(v.tool.depthMM).toBeGreaterThan(4);
+    expect(v.axis()!.direction.y).toBeCloseTo(-1);
+  } finally { v.dispose(); }
+});
+
+it.each([-70, 70])('drags the cut gizmo from %i px along its axis without jumping', offset => {
+  const v = cutGizmo();
+  try {
+    // View the plane edge-on so only the arrow can claim the pointer at either end.
+    v.camera.position.set(0, 4, 250); v.camera.lookAt(0, 4, 0); v.camera.updateMatrixWorld();
+    const edge = v.project(new Vector3(55, 4, 70));
+    v.send('pointerdown', edge); v.send('pointerup', edge);
+    const { handle, direction } = v.axis()!;
+    const start = handle.clone().addScaledVector(direction, offset);
+    const end = v.project(new Vector3(0, 24, 0)).addScaledVector(direction, offset);
+    expect(v.send('pointerdown', start).defaultPrevented).toBe(true);
+    expect(v.tool.depthMM).toBe(4);
+    v.send('pointermove', end); expect(v.tool.depthMM).toBeCloseTo(24);
+    v.send('pointerup', end); expect(v.tool.depthMM).toBeCloseTo(24);
+    expect(v.captured.size).toBe(0);
+  } finally { v.dispose(); }
+});
+
+it('selects only the visible cut plane, drags the handle through the model, and reopens the applied cut', async () => {
+  const v = cutGizmo(), { tool, send, project } = v;
+  try {
+    const obscured = project(new Vector3(...tool.planeCenter));
+    expect(send('pointerdown', obscured).defaultPrevented).toBe(false);
+    send('pointerup', obscured); expect(v.axis()).toBeNull();
+    const exposed = project(new Vector3(52, tool.depthMM, 20));
+    expect(send('pointerdown', exposed).defaultPrevented).toBe(true);
+    send('pointerup', exposed); expect(tool.depthMM).toBe(4);
+    expect(v.axis()!.handle.distanceTo(obscured)).toBeCloseTo(0);
+    send('pointerdown', obscured); expect(tool.dragging).toBe(true); expect(v.captured.has(1)).toBe(true);
+    send('pointermove', project(new Vector3(0, 60, 0)), 2); expect(tool.depthMM).toBe(4);
+    send('pointermove', project(new Vector3(0, 60, 0))); expect(tool.depthMM).toBeCloseTo(60);
+    send('pointerup', project(new Vector3(0, 32, 0))); expect(tool.depthMM).toBeCloseTo(32);
+    expect(tool.dragging).toBe(false); expect(v.captured.size).toBe(0);
+    await tool.apply(); expect(v.axis()).toBeNull(); expect(tool.view).toBe('result');
+    expect(tool.result!.plane.offset).toBeCloseTo(32);
+    v.controls.edit(); expect(tool.view).toBe('preview'); expect(v.axis()!.ratio).toBeCloseTo(0.4);
+    send('pointerdown', v.axis()!.handle); send('pointerup', v.axis()!.from);
+    expect(tool.depthMM).toBeCloseTo(0.8); expect(tool.result).toBeNull();
+    tool.setDirection('x'); v.controls.update(); expect(v.axis()!.ratio).toBeCloseTo(0.01);
+    send('pointerdown', v.axis()!.handle); send('pointerup', v.axis()!.to);
+    expect(tool.depthMM).toBeCloseTo(79.2); expect(tool.empty).toBe(false);
+    const blank = new Vector2(3, 5);
+    send('pointerdown', blank); send('pointerup', blank); expect(v.axis()).toBeNull();
+  } finally { v.dispose(); }
+});
+
+it('supports direct plane dragging, escape to restore depth and releasing capture on mode changes', () => {
+  const v = cutGizmo(), { tool, send, project } = v;
+  try {
+    const start = project(new Vector3(52, tool.depthMM, 20));
+    send('pointerdown', start);
+    send('pointermove', start.clone().addScaledVector(v.axis()!.direction, 2000));
+    expect(tool.depthMM).toBeCloseTo(79.2);
+    v.escape(); expect(tool.depthMM).toBe(4); expect(v.captured.size).toBe(0);
+    v.escape(); expect(v.axis()).toBeNull();
+    send('pointerdown', start); send('pointercancel', start);
+    expect(tool.dragging).toBe(false); expect(v.captured.size).toBe(0);
+    send('pointerdown', start); tool.setMode('add');
+    expect(tool.dragging).toBe(false); expect(v.axis()).toBeNull(); expect(v.captured.size).toBe(0);
+    expect(send('pointerdown', start).defaultPrevented).toBe(false);
+  } finally { v.dispose(); }
 });
 
 function combinedGizmo() {
